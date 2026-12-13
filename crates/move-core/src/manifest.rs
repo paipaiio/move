@@ -1,0 +1,159 @@
+use crate::platform::{HostInfo, TargetOs};
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub const SCHEMA_VERSION: &str = "1.0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ItemCategory {
+    SystemPackage,
+    Runtime,
+    PythonPackage,
+    NodePackage,
+    LangTool,
+    IdeExtension,
+    ConfigAsset,
+}
+
+impl ItemCategory {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::SystemPackage => "系统软件 / CLI",
+            Self::Runtime => "语言运行时",
+            Self::PythonPackage => "Python 包与工具",
+            Self::NodePackage => "Node.js 全局包",
+            Self::LangTool => "其他语言工具 (Rust/Go)",
+            Self::IdeExtension => "IDE 插件",
+            Self::ConfigAsset => "配置与环境资产",
+        }
+    }
+
+    /// Execution stage in the restore DAG (lower runs earlier).
+    pub fn dag_stage(&self) -> u8 {
+        match self {
+            Self::SystemPackage => 1,
+            Self::Runtime => 2,
+            Self::PythonPackage | Self::NodePackage | Self::LangTool => 3,
+            Self::IdeExtension => 4,
+            Self::ConfigAsset => 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetOverride {
+    /// Target package manager id (e.g. "winget", "scoop", "brew", "apt", "cargo", "custom")
+    pub provider: String,
+    /// Target package name (or description when provider == "custom")
+    pub package: String,
+    /// Optional explicit install command (auto-generated if omitted)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageItem {
+    /// Original package name reported by the source provider.
+    pub name: String,
+    /// Cross-OS canonical identifier if recognized by Move Registry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical_id: Option<String>,
+    /// Source provider id (e.g. "brew", "brew-cask", "pip-top", "uv-tool", "npm-global", "vscode").
+    pub provider: String,
+    pub category: ItemCategory,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional metadata (e.g. conda env name, node runtime version, pip dependency count).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, String>,
+    /// Per-target-OS manual mapping overrides configured by the user.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub target_overrides: BTreeMap<TargetOs, TargetOverride>,
+    /// Whether this item is selected for migration (toggled in TUI).
+    #[serde(default = "default_true")]
+    pub selected: bool,
+    /// Human-readable note or warning (e.g. OS-specific package).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CondaEnvSpec {
+    pub name: String,
+    #[serde(default)]
+    pub channels: Vec<String>,
+    /// Explicit top-level specs extracted via `--from-history`.
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default = "default_true")]
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitRepoWarning {
+    pub path: String,
+    pub remote_url: Option<String>,
+    pub branch: Option<String>,
+    pub dirty_files: usize,
+    pub unpushed_commits: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveManifest {
+    pub schema_version: String,
+    pub generated_at: DateTime<Utc>,
+    pub source: HostInfo,
+    #[serde(default)]
+    pub items: Vec<PackageItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conda_envs: Vec<CondaEnvSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_warnings: Vec<GitRepoWarning>,
+}
+
+impl MoveManifest {
+    pub fn new(source: HostInfo) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION.to_string(),
+            generated_at: Utc::now(),
+            source,
+            items: Vec::new(),
+            conda_envs: Vec::new(),
+            git_warnings: Vec::new(),
+        }
+    }
+
+    pub fn save_toml(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create directory {}", parent.display()))?;
+            }
+        }
+        let serialized = toml::to_string_pretty(self).context("failed to serialize manifest")?;
+        let header = "# Move Developer Environment Manifest\n# Edit freely, commit to Git, or run `move plan <file>` on your new machine.\n\n";
+        std::fs::write(path, format!("{header}{serialized}"))
+            .with_context(|| format!("failed to write manifest to {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn load_toml(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read manifest {}", path.display()))?;
+        let manifest: Self = toml::from_str(&content)
+            .with_context(|| format!("failed to parse TOML manifest {}", path.display()))?;
+        Ok(manifest)
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.items.iter().filter(|i| i.selected).count()
+    }
+}

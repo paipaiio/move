@@ -1,0 +1,908 @@
+pub mod os_filters;
+
+use anyhow::{Context, Result};
+use move_core::manifest::{PackageItem, TargetOverride};
+use move_core::planner::{PackageTranslator, PlanStep, StepAction};
+use move_core::platform::{LinuxDistro, TargetOs};
+use move_core::runner::run_capture;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+const EMBEDDED_REGISTRY_TOML: &str = include_str!("../../../registry/packages.toml");
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CanonicalPackage {
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub brew: Option<String>,
+    pub brew_cask: Option<String>,
+    pub winget: Option<String>,
+    pub scoop: Option<String>,
+    pub apt: Option<String>,
+    pub dnf: Option<String>,
+    pub pacman: Option<String>,
+    pub cargo: Option<String>,
+    pub uv: Option<String>,
+    pub npm: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct RegistryFile {
+    #[serde(default)]
+    package: Vec<CanonicalPackage>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CanonicalRegistry {
+    packages: Vec<CanonicalPackage>,
+    by_id: HashMap<String, usize>,
+    by_alias: HashMap<String, usize>,
+}
+
+impl CanonicalRegistry {
+    pub fn load_embedded() -> Result<Self> {
+        Self::from_packages(Self::parse_toml_packages(EMBEDDED_REGISTRY_TOML)?)
+    }
+
+    /// Loads embedded registry and merges user custom mappings from `~/.config/move/registry.toml`.
+    pub fn load_with_user_overrides() -> Result<Self> {
+        let mut pkgs = Self::parse_toml_packages(EMBEDDED_REGISTRY_TOML)?;
+        if let Some(user_path) = Self::user_registry_path() {
+            if user_path.exists() {
+                if let Ok(raw) = std::fs::read_to_string(&user_path) {
+                    if let Ok(user_pkgs) = Self::parse_toml_packages(&raw) {
+                        for upkg in user_pkgs {
+                            if let Some(existing) = pkgs
+                                .iter_mut()
+                                .find(|p| p.id.eq_ignore_ascii_case(&upkg.id))
+                            {
+                                merge_package(existing, upkg);
+                            } else {
+                                pkgs.push(upkg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self::from_packages(pkgs)
+    }
+
+    pub fn user_registry_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("move").join("registry.toml"))
+    }
+
+    /// Persists a user-defined mapping to `~/.config/move/registry.toml` and updates `self` in memory.
+    pub fn upsert_user_mapping(
+        &mut self,
+        source_name: &str,
+        target_provider: &str,
+        target_package: &str,
+    ) -> Result<PathBuf> {
+        let path = Self::user_registry_path()
+            .context("could not determine user config directory for Move registry")?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut user_file: RegistryFile = if path.exists() {
+            let raw = std::fs::read_to_string(&path)?;
+            toml::from_str(&raw).unwrap_or_default()
+        } else {
+            RegistryFile::default()
+        };
+
+        let id = source_name.trim().to_ascii_lowercase();
+        let entry = match user_file
+            .package
+            .iter_mut()
+            .find(|p| p.id.eq_ignore_ascii_case(&id))
+        {
+            Some(p) => p,
+            None => {
+                user_file.package.push(CanonicalPackage {
+                    id: id.clone(),
+                    description: "User custom mapping".into(),
+                    aliases: vec![source_name.to_string()],
+                    ..Default::default()
+                });
+                user_file.package.last_mut().unwrap()
+            }
+        };
+
+        set_provider_field(entry, target_provider, target_package.to_string());
+        let serialized = toml::to_string_pretty(&user_file)?;
+        std::fs::write(
+            &path,
+            format!("# Move User Custom Package Registry\n# Automatically merged on top of built-in registry.\n\n{serialized}"),
+        )?;
+
+        // Reload in-memory registry so changes take effect immediately
+        *self = Self::load_with_user_overrides()?;
+        Ok(path)
+    }
+
+    fn parse_toml_packages(raw: &str) -> Result<Vec<CanonicalPackage>> {
+        let parsed: RegistryFile =
+            toml::from_str(raw).context("failed to parse canonical packages.toml")?;
+        Ok(parsed.package)
+    }
+
+    fn from_packages(packages: Vec<CanonicalPackage>) -> Result<Self> {
+        let mut by_id = HashMap::new();
+        let mut by_alias = HashMap::new();
+
+        for (idx, pkg) in packages.iter().enumerate() {
+            by_id.insert(pkg.id.to_ascii_lowercase(), idx);
+
+            let candidates = [
+                Some(pkg.id.as_str()),
+                pkg.brew.as_deref(),
+                pkg.brew_cask.as_deref(),
+                pkg.winget.as_deref(),
+                pkg.scoop.as_deref(),
+                pkg.apt.as_deref(),
+                pkg.dnf.as_deref(),
+                pkg.pacman.as_deref(),
+                pkg.cargo.as_deref(),
+                pkg.uv.as_deref(),
+                pkg.npm.as_deref(),
+            ];
+            for cand in candidates.into_iter().flatten() {
+                by_alias.insert(cand.to_ascii_lowercase(), idx);
+                if let Some(last) = cand.rsplit('/').next() {
+                    by_alias.entry(last.to_ascii_lowercase()).or_insert(idx);
+                }
+            }
+            for alias in &pkg.aliases {
+                by_alias.insert(alias.to_ascii_lowercase(), idx);
+            }
+        }
+
+        Ok(Self {
+            packages,
+            by_id,
+            by_alias,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.packages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty()
+    }
+
+    pub fn lookup(&self, query: &str) -> Option<&CanonicalPackage> {
+        let key = query.trim().to_ascii_lowercase();
+        if let Some(&idx) = self.by_id.get(&key) {
+            return Some(&self.packages[idx]);
+        }
+        if let Some(&idx) = self.by_alias.get(&key) {
+            return Some(&self.packages[idx]);
+        }
+        if let Some((base, _)) = key.split_once('@') {
+            if let Some(&idx) = self.by_id.get(base).or_else(|| self.by_alias.get(base)) {
+                return Some(&self.packages[idx]);
+            }
+        }
+        None
+    }
+
+    pub fn resolve_canonical_id(&self, name: &str) -> Option<String> {
+        self.lookup(name).map(|p| p.id.clone())
+    }
+
+    pub fn resolve_for_target(
+        &self,
+        pkg: &CanonicalPackage,
+        target_os: TargetOs,
+        linux_distro: Option<LinuxDistro>,
+        prefer_modern: bool,
+    ) -> Option<(String, String, String)> {
+        if prefer_modern {
+            if let Some(uv_pkg) = &pkg.uv {
+                return Some((
+                    "uv-tool".into(),
+                    uv_pkg.clone(),
+                    build_install_command("uv-tool", uv_pkg),
+                ));
+            }
+        }
+
+        match target_os {
+            TargetOs::Macos => {
+                if let Some(formula) = &pkg.brew {
+                    return Some((
+                        "brew".into(),
+                        formula.clone(),
+                        build_install_command("brew", formula),
+                    ));
+                }
+                if let Some(cask) = &pkg.brew_cask {
+                    return Some((
+                        "brew-cask".into(),
+                        cask.clone(),
+                        build_install_command("brew-cask", cask),
+                    ));
+                }
+            }
+            TargetOs::Windows => {
+                if let Some(winget) = &pkg.winget {
+                    return Some((
+                        "winget".into(),
+                        winget.clone(),
+                        build_install_command("winget", winget),
+                    ));
+                }
+                if let Some(scoop) = &pkg.scoop {
+                    return Some((
+                        "scoop".into(),
+                        scoop.clone(),
+                        build_install_command("scoop", scoop),
+                    ));
+                }
+            }
+            TargetOs::Linux => {
+                let distro = linux_distro.unwrap_or(LinuxDistro::DebianUbuntu);
+                match distro {
+                    LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => {
+                        if let Some(apt) = &pkg.apt {
+                            return Some((
+                                "apt".into(),
+                                apt.clone(),
+                                build_install_command("apt", apt),
+                            ));
+                        }
+                    }
+                    LinuxDistro::FedoraRhel => {
+                        if let Some(dnf) = &pkg.dnf {
+                            return Some((
+                                "dnf".into(),
+                                dnf.clone(),
+                                build_install_command("dnf", dnf),
+                            ));
+                        }
+                    }
+                    LinuxDistro::Arch => {
+                        if let Some(pacman) = &pkg.pacman {
+                            return Some((
+                                "pacman".into(),
+                                pacman.clone(),
+                                build_install_command("pacman", pacman),
+                            ));
+                        }
+                    }
+                }
+                if let Some(brew) = &pkg.brew {
+                    return Some((
+                        "brew".into(),
+                        brew.clone(),
+                        build_install_command("brew", brew),
+                    ));
+                }
+            }
+        }
+
+        if let Some(uv_pkg) = &pkg.uv {
+            return Some((
+                "uv-tool".into(),
+                uv_pkg.clone(),
+                build_install_command("uv-tool", uv_pkg),
+            ));
+        }
+        if let Some(npm_pkg) = &pkg.npm {
+            return Some((
+                "npm-global".into(),
+                npm_pkg.clone(),
+                build_install_command("npm-global", npm_pkg),
+            ));
+        }
+        if let Some(cargo_pkg) = &pkg.cargo {
+            return Some((
+                "cargo".into(),
+                cargo_pkg.clone(),
+                build_install_command("cargo", cargo_pkg),
+            ));
+        }
+
+        None
+    }
+}
+
+pub fn build_install_command(provider: &str, pkg: &str) -> String {
+    match provider {
+        "brew" => format!("brew install {pkg}"),
+        "brew-cask" => format!("brew install --cask {pkg}"),
+        "winget" => format!(
+            "winget install --id {pkg} --exact --accept-source-agreements --accept-package-agreements"
+        ),
+        "scoop" => format!("scoop install {pkg}"),
+        "apt" => format!("sudo apt-get install -y {pkg}"),
+        "dnf" => format!("sudo dnf install -y {pkg}"),
+        "pacman" => format!("sudo pacman -S --noconfirm --needed {pkg}"),
+        "uv-tool" => format!("uv tool install {pkg}"),
+        "pipx" => format!("pipx install {pkg}"),
+        "pip" => format!("python3 -m pip install {pkg}"),
+        "npm-global" => format!("npm install -g {pkg}"),
+        "pnpm-global" => format!("pnpm add -g {pkg}"),
+        "cargo" => format!("cargo install {pkg}"),
+        "custom" => pkg.to_string(),
+        other => format!("{other} install {pkg}"),
+    }
+}
+
+/// Candidate providers offered in TUI/CLI when manually mapping an item for a target OS.
+pub fn suggested_providers_for_os(target_os: TargetOs) -> &'static [&'static str] {
+    match target_os {
+        TargetOs::Windows => &[
+            "winget",
+            "scoop",
+            "uv-tool",
+            "npm-global",
+            "cargo",
+            "custom",
+        ],
+        TargetOs::Macos => &[
+            "brew",
+            "brew-cask",
+            "uv-tool",
+            "npm-global",
+            "cargo",
+            "custom",
+        ],
+        TargetOs::Linux => &[
+            "apt",
+            "dnf",
+            "pacman",
+            "brew",
+            "uv-tool",
+            "npm-global",
+            "cargo",
+            "custom",
+        ],
+    }
+}
+
+/// Queries the local host's native package manager for candidate packages matching `query`.
+/// Returns `(provider, package_name)` pairs (up to 6 results).
+pub fn search_local_candidates(query: &str) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    let q = query.trim();
+    if q.is_empty() {
+        return results;
+    }
+
+    match TargetOs::current() {
+        TargetOs::Windows => {
+            if let Ok(res) = run_capture("winget", &["search", q, "--accept-source-agreements"]) {
+                if res.success {
+                    for line in res.stdout.lines().skip(2) {
+                        let cols: Vec<_> = line.split_whitespace().collect();
+                        if let Some(id) = cols.iter().find(|c| c.contains('.')) {
+                            results.push(("winget".into(), (*id).to_string()));
+                            if results.len() >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TargetOs::Macos => {
+            if let Ok(res) = run_capture("brew", &["search", "--formula", q]) {
+                if res.success {
+                    for line in res.stdout.lines() {
+                        let name = line.trim();
+                        if !name.is_empty() && !name.starts_with("==>") {
+                            results.push(("brew".into(), name.to_string()));
+                            if results.len() >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TargetOs::Linux => {
+            if let Ok(res) = run_capture("apt-cache", &["search", "--names-only", q]) {
+                if res.success {
+                    for line in res.stdout.lines() {
+                        if let Some((pkg, _)) = line.split_once(" - ") {
+                            results.push(("apt".into(), pkg.trim().to_string()));
+                            if results.len() >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    results
+}
+
+fn merge_package(dst: &mut CanonicalPackage, src: CanonicalPackage) {
+    if !src.description.is_empty() && dst.description.is_empty() {
+        dst.description = src.description;
+    }
+    for a in src.aliases {
+        if !dst.aliases.contains(&a) {
+            dst.aliases.push(a);
+        }
+    }
+    if src.brew.is_some() {
+        dst.brew = src.brew;
+    }
+    if src.brew_cask.is_some() {
+        dst.brew_cask = src.brew_cask;
+    }
+    if src.winget.is_some() {
+        dst.winget = src.winget;
+    }
+    if src.scoop.is_some() {
+        dst.scoop = src.scoop;
+    }
+    if src.apt.is_some() {
+        dst.apt = src.apt;
+    }
+    if src.dnf.is_some() {
+        dst.dnf = src.dnf;
+    }
+    if src.pacman.is_some() {
+        dst.pacman = src.pacman;
+    }
+    if src.cargo.is_some() {
+        dst.cargo = src.cargo;
+    }
+    if src.uv.is_some() {
+        dst.uv = src.uv;
+    }
+    if src.npm.is_some() {
+        dst.npm = src.npm;
+    }
+}
+
+fn set_provider_field(pkg: &mut CanonicalPackage, provider: &str, val: String) {
+    match provider {
+        "brew" => pkg.brew = Some(val),
+        "brew-cask" => pkg.brew_cask = Some(val),
+        "winget" => pkg.winget = Some(val),
+        "scoop" => pkg.scoop = Some(val),
+        "apt" => pkg.apt = Some(val),
+        "dnf" => pkg.dnf = Some(val),
+        "pacman" => pkg.pacman = Some(val),
+        "cargo" => pkg.cargo = Some(val),
+        "uv" | "uv-tool" => pkg.uv = Some(val),
+        "npm" | "npm-global" => pkg.npm = Some(val),
+        _ => {}
+    }
+}
+
+impl PackageTranslator for CanonicalRegistry {
+    fn translate(
+        &self,
+        item: &PackageItem,
+        source_os: TargetOs,
+        target_os: TargetOs,
+        linux_distro: Option<LinuxDistro>,
+        prefer_modern: bool,
+    ) -> PlanStep {
+        let step_id = format!("{}:{}", item.provider, item.name);
+
+        // 0. Explicit per-item user override takes highest priority!
+        if let Some(ov) = item.target_overrides.get(&target_os) {
+            return build_override_step(item, ov, &step_id);
+        }
+
+        // 1. OS incompatibility filter (e.g. pywin32, pyobjc, fsevents, cocoapods, mas)
+        if let Some(reason) =
+            os_filters::check_os_incompatibility(&item.provider, &item.name, target_os)
+        {
+            return PlanStep {
+                id: step_id,
+                stage: item.category.dag_stage(),
+                category: item.category,
+                source_name: item.name.clone(),
+                source_provider: item.provider.clone(),
+                canonical_id: item.canonical_id.clone(),
+                target_provider: None,
+                target_package: None,
+                command: None,
+                action: StepAction::SkipIncompatible,
+                reason: reason.to_string(),
+            };
+        }
+
+        // 2. Language-level cross-platform ecosystems (Python, Node, Cargo, Go, IDE)
+        if let Some(step) = translate_language_or_ide(item, target_os, prefer_modern, &step_id) {
+            return step;
+        }
+
+        // 3. System packages: try Canonical Registry (embedded + user custom registry)
+        let canonical = item
+            .canonical_id
+            .as_deref()
+            .and_then(|id| self.lookup(id))
+            .or_else(|| self.lookup(&item.name));
+
+        if let Some(pkg) = canonical {
+            if let Some((t_prov, t_pkg, cmd)) =
+                self.resolve_for_target(pkg, target_os, linux_distro, prefer_modern)
+            {
+                let cross_note = if source_os != target_os {
+                    format!(
+                        "跨平台映射: {} ({}) -> {} ({})",
+                        item.name, item.provider, t_pkg, t_prov
+                    )
+                } else {
+                    format!("规范映射安装 ({t_prov})")
+                };
+                return PlanStep {
+                    id: step_id,
+                    stage: item.category.dag_stage(),
+                    category: item.category,
+                    source_name: item.name.clone(),
+                    source_provider: item.provider.clone(),
+                    canonical_id: Some(pkg.id.clone()),
+                    target_provider: Some(t_prov),
+                    target_package: Some(t_pkg),
+                    command: Some(cmd),
+                    action: StepAction::Install,
+                    reason: cross_note,
+                };
+            }
+        }
+
+        // 4. Same-OS fallback for unmapped system packages
+        if source_os == target_os {
+            if let Some(cmd) = same_os_install_command(&item.provider, &item.name) {
+                return PlanStep {
+                    id: step_id,
+                    stage: item.category.dag_stage(),
+                    category: item.category,
+                    source_name: item.name.clone(),
+                    source_provider: item.provider.clone(),
+                    canonical_id: item.canonical_id.clone(),
+                    target_provider: Some(item.provider.clone()),
+                    target_package: Some(item.name.clone()),
+                    command: Some(cmd),
+                    action: StepAction::Install,
+                    reason: format!("同系统原样还原 ({})", item.provider),
+                };
+            }
+        }
+
+        // 5. Cross-OS unmapped package -> needs manual review
+        PlanStep {
+            id: step_id,
+            stage: item.category.dag_stage(),
+            category: item.category,
+            source_name: item.name.clone(),
+            source_provider: item.provider.clone(),
+            canonical_id: item.canonical_id.clone(),
+            target_provider: None,
+            target_package: None,
+            command: None,
+            action: StepAction::NeedsManualReview,
+            reason: format!(
+                "跨系统 ({source_os} -> {target_os}) 未命中映射库（可在 TUI 按 e 指定映射，或运行 `move resolve`）"
+            ),
+        }
+    }
+}
+
+fn build_override_step(item: &PackageItem, ov: &TargetOverride, step_id: &str) -> PlanStep {
+    let cmd = ov
+        .command
+        .clone()
+        .unwrap_or_else(|| build_install_command(&ov.provider, &ov.package));
+    PlanStep {
+        id: step_id.to_string(),
+        stage: item.category.dag_stage(),
+        category: item.category,
+        source_name: item.name.clone(),
+        source_provider: item.provider.clone(),
+        canonical_id: item.canonical_id.clone(),
+        target_provider: Some(ov.provider.clone()),
+        target_package: Some(ov.package.clone()),
+        command: Some(cmd),
+        action: StepAction::Install,
+        reason: format!("用户手动映射 ({}:{})", ov.provider, ov.package),
+    }
+}
+
+fn translate_language_or_ide(
+    item: &PackageItem,
+    target_os: TargetOs,
+    prefer_modern: bool,
+    step_id: &str,
+) -> Option<PlanStep> {
+    let (target_provider, cmd, reason) = match item.provider.as_str() {
+        "pyenv" | "uv-python" => {
+            if prefer_modern || item.provider == "uv-python" || target_os == TargetOs::Windows {
+                (
+                    "uv-python",
+                    format!("uv python install {}", item.name),
+                    "通过 uv 安装 Python 运行时".to_string(),
+                )
+            } else {
+                (
+                    "pyenv",
+                    format!("pyenv install -s {}", item.name),
+                    "通过 pyenv 安装 Python 运行时".to_string(),
+                )
+            }
+        }
+        "uv-tool" => (
+            "uv-tool",
+            format!("uv tool install {}", item.name),
+            "通过 uv tool 安装 Python CLI".to_string(),
+        ),
+        "pipx" => {
+            if prefer_modern {
+                (
+                    "uv-tool",
+                    format!("uv tool install {}", item.name),
+                    "现代化升级: pipx -> uv tool".to_string(),
+                )
+            } else {
+                (
+                    "pipx",
+                    format!("pipx install {}", item.name),
+                    "通过 pipx 隔离安装 Python CLI".to_string(),
+                )
+            }
+        }
+        "pip-top" => {
+            let pkg_spec = match &item.version {
+                Some(v) if !v.is_empty() => format!("{}=={}", item.name, v),
+                _ => item.name.clone(),
+            };
+            if prefer_modern {
+                (
+                    "uv-pip",
+                    format!("uv pip install --system {pkg_spec}"),
+                    "基于依赖图去噪后的顶层 Python 包 (uv)".to_string(),
+                )
+            } else {
+                (
+                    "pip",
+                    format!("python3 -m pip install {pkg_spec}"),
+                    "基于依赖图去噪后的顶层 Python 包 (pip)".to_string(),
+                )
+            }
+        }
+        "nvm" | "fnm" | "volta-node" | "mise-node" => {
+            if prefer_modern {
+                (
+                    "fnm",
+                    format!("fnm install {}", item.name),
+                    "现代化升级: 使用 fnm 安装 Node 版本".to_string(),
+                )
+            } else if item.provider == "fnm" {
+                (
+                    "fnm",
+                    format!("fnm install {}", item.name),
+                    "通过 fnm 安装 Node 版本".to_string(),
+                )
+            } else if item.provider == "volta-node" {
+                (
+                    "volta",
+                    format!("volta install node@{}", item.name),
+                    "通过 volta 安装 Node 版本".to_string(),
+                )
+            } else {
+                (
+                    "fnm",
+                    format!("fnm install {}", item.name),
+                    "跨平台安装 Node 版本 (nvm -> fnm 兼容)".to_string(),
+                )
+            }
+        }
+        "npm-global" => (
+            "npm-global",
+            format!("npm install -g {}", item.name),
+            "安装全局 npm 包".to_string(),
+        ),
+        "pnpm-global" => (
+            "pnpm-global",
+            format!("pnpm add -g {}", item.name),
+            "安装全局 pnpm 包".to_string(),
+        ),
+        "yarn-global" => (
+            "yarn-global",
+            format!("yarn global add {}", item.name),
+            "安装全局 yarn 包".to_string(),
+        ),
+        "bun-global" => (
+            "bun-global",
+            format!("bun add -g {}", item.name),
+            "安装全局 bun 包".to_string(),
+        ),
+        "cargo" => (
+            "cargo",
+            format!("cargo install {}", item.name),
+            "通过 cargo 安装 Rust CLI 工具".to_string(),
+        ),
+        "go-bin" => {
+            let spec = item
+                .meta
+                .get("module_path")
+                .cloned()
+                .unwrap_or_else(|| item.name.clone());
+            (
+                "go-bin",
+                format!("go install {spec}@latest"),
+                "通过 go install 重建 Go 工具".to_string(),
+            )
+        }
+        "vscode" => (
+            "vscode",
+            format!("code --install-extension {}", item.name),
+            "安装 VS Code 插件".to_string(),
+        ),
+        "cursor" => (
+            "cursor",
+            format!("cursor --install-extension {}", item.name),
+            "安装 Cursor 插件".to_string(),
+        ),
+        "windsurf" => (
+            "windsurf",
+            format!("windsurf --install-extension {}", item.name),
+            "安装 Windsurf 插件".to_string(),
+        ),
+        _ => return None,
+    };
+
+    Some(PlanStep {
+        id: step_id.to_string(),
+        stage: item.category.dag_stage(),
+        category: item.category,
+        source_name: item.name.clone(),
+        source_provider: item.provider.clone(),
+        canonical_id: item.canonical_id.clone(),
+        target_provider: Some(target_provider.to_string()),
+        target_package: Some(item.name.clone()),
+        command: Some(cmd),
+        action: StepAction::Install,
+        reason,
+    })
+}
+
+fn same_os_install_command(provider: &str, name: &str) -> Option<String> {
+    match provider {
+        "brew" | "brew-cask" | "winget" | "scoop" | "apt" | "dnf" | "pacman" => {
+            Some(build_install_command(provider, name))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use move_core::manifest::ItemCategory;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn maps_brew_ripgrep_to_windows_winget() {
+        let reg = CanonicalRegistry::load_embedded().expect("embedded registry");
+        let item = PackageItem {
+            name: "ripgrep".into(),
+            canonical_id: reg.resolve_canonical_id("ripgrep"),
+            provider: "brew".into(),
+            category: ItemCategory::SystemPackage,
+            version: Some("14.1.1".into()),
+            meta: BTreeMap::new(),
+            target_overrides: BTreeMap::new(),
+            selected: true,
+            note: None,
+        };
+        let step = reg.translate(&item, TargetOs::Macos, TargetOs::Windows, None, false);
+        assert_eq!(step.action, StepAction::Install);
+        assert_eq!(step.target_provider.as_deref(), Some("winget"));
+        assert_eq!(
+            step.target_package.as_deref(),
+            Some("BurntSushi.ripgrep.MSVC")
+        );
+    }
+
+    #[test]
+    fn skips_pyobjc_and_cocoapods_on_windows() {
+        let reg = CanonicalRegistry::load_embedded().expect("embedded registry");
+        let item = PackageItem {
+            name: "pyobjc-core".into(),
+            canonical_id: None,
+            provider: "pip-top".into(),
+            category: ItemCategory::PythonPackage,
+            version: Some("10.3".into()),
+            meta: BTreeMap::new(),
+            target_overrides: BTreeMap::new(),
+            selected: true,
+            note: None,
+        };
+        assert_eq!(
+            reg.translate(&item, TargetOs::Macos, TargetOs::Windows, None, false)
+                .action,
+            StepAction::SkipIncompatible
+        );
+
+        let pods = PackageItem {
+            name: "cocoapods".into(),
+            canonical_id: None,
+            provider: "brew".into(),
+            category: ItemCategory::SystemPackage,
+            version: None,
+            meta: BTreeMap::new(),
+            target_overrides: BTreeMap::new(),
+            selected: true,
+            note: None,
+        };
+        assert_eq!(
+            reg.translate(&pods, TargetOs::Macos, TargetOs::Windows, None, false)
+                .action,
+            StepAction::SkipIncompatible
+        );
+    }
+
+    #[test]
+    fn user_override_takes_priority_over_manual_review() {
+        let reg = CanonicalRegistry::load_embedded().expect("embedded registry");
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            TargetOs::Windows,
+            TargetOverride {
+                provider: "winget".into(),
+                package: "CustomVendor.MyTool".into(),
+                command: None,
+            },
+        );
+        let item = PackageItem {
+            name: "my-obscure-tool".into(),
+            canonical_id: None,
+            provider: "brew".into(),
+            category: ItemCategory::SystemPackage,
+            version: None,
+            meta: BTreeMap::new(),
+            target_overrides: overrides,
+            selected: true,
+            note: None,
+        };
+        let step = reg.translate(&item, TargetOs::Macos, TargetOs::Windows, None, false);
+        assert_eq!(step.action, StepAction::Install);
+        assert_eq!(step.target_package.as_deref(), Some("CustomVendor.MyTool"));
+    }
+
+    #[test]
+    fn maps_fd_to_ubuntu_apt_fd_find() {
+        let reg = CanonicalRegistry::load_embedded().expect("embedded registry");
+        let item = PackageItem {
+            name: "fd".into(),
+            canonical_id: Some("fd".into()),
+            provider: "brew".into(),
+            category: ItemCategory::SystemPackage,
+            version: None,
+            meta: BTreeMap::new(),
+            target_overrides: BTreeMap::new(),
+            selected: true,
+            note: None,
+        };
+        let step = reg.translate(
+            &item,
+            TargetOs::Macos,
+            TargetOs::Linux,
+            Some(LinuxDistro::DebianUbuntu),
+            false,
+        );
+        assert_eq!(step.action, StepAction::Install);
+        assert_eq!(step.target_provider.as_deref(), Some("apt"));
+        assert_eq!(step.target_package.as_deref(), Some("fd-find"));
+    }
+}

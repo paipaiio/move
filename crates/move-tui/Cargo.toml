@@ -1,0 +1,12 @@
+[package]
+name = "move-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+move-core = { path = "../move-core" }
+move-registry = { path = "../move-registry" }
+ratatui.workspace = true

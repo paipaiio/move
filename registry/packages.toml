@@ -1,0 +1,844 @@
+# Move Canonical Package Registry
+# Maps common developer tools & applications across macOS, Windows, Linux, and cross-platform runtimes.
+
+[[package]]
+id = "git"
+description = "Distributed version control system"
+brew = "git"
+winget = "Git.Git"
+scoop = "git"
+apt = "git"
+dnf = "git"
+pacman = "git"
+
+[[package]]
+id = "gh"
+description = "GitHub CLI"
+brew = "gh"
+winget = "GitHub.cli"
+scoop = "gh"
+apt = "gh"
+dnf = "gh"
+pacman = "github-cli"
+
+[[package]]
+id = "git-lfs"
+description = "Git Large File Storage"
+brew = "git-lfs"
+winget = "GitHub.GitLFS"
+scoop = "git-lfs"
+apt = "git-lfs"
+dnf = "git-lfs"
+pacman = "git-lfs"
+
+[[package]]
+id = "lazygit"
+description = "Terminal UI for git commands"
+brew = "lazygit"
+winget = "JesseDuffield.lazygit"
+scoop = "lazygit"
+pacman = "lazygit"
+
+[[package]]
+id = "delta"
+description = "Syntax-highlighting pager for git and diff"
+brew = "git-delta"
+winget = "dandavison.delta"
+scoop = "delta"
+pacman = "git-delta"
+cargo = "git-delta"
+
+[[package]]
+id = "ripgrep"
+description = "Fast recursive line search (rg)"
+brew = "ripgrep"
+winget = "BurntSushi.ripgrep.MSVC"
+scoop = "ripgrep"
+apt = "ripgrep"
+dnf = "ripgrep"
+pacman = "ripgrep"
+cargo = "ripgrep"
+
+[[package]]
+id = "fd"
+description = "Simple, fast alternative to find"
+brew = "fd"
+winget = "sharkdp.fd"
+scoop = "fd"
+apt = "fd-find"
+dnf = "fd-find"
+pacman = "fd"
+cargo = "fd-find"
+
+[[package]]
+id = "fzf"
+description = "Command-line fuzzy finder"
+brew = "fzf"
+winget = "junegunn.fzf"
+scoop = "fzf"
+apt = "fzf"
+dnf = "fzf"
+pacman = "fzf"
+
+[[package]]
+id = "bat"
+description = "Cat clone with syntax highlighting"
+brew = "bat"
+winget = "sharkdp.bat"
+scoop = "bat"
+apt = "bat"
+dnf = "bat"
+pacman = "bat"
+cargo = "bat"
+
+[[package]]
+id = "eza"
+description = "Modern replacement for ls"
+brew = "eza"
+winget = "eza-community.eza"
+scoop = "eza"
+apt = "eza"
+pacman = "eza"
+cargo = "eza"
+
+[[package]]
+id = "zoxide"
+description = "Smarter cd command"
+brew = "zoxide"
+winget = "ajeetdsouza.zoxide"
+scoop = "zoxide"
+apt = "zoxide"
+dnf = "zoxide"
+pacman = "zoxide"
+cargo = "zoxide"
+
+[[package]]
+id = "starship"
+description = "Cross-shell customizable prompt"
+brew = "starship"
+winget = "Starship.Starship"
+scoop = "starship"
+pacman = "starship"
+cargo = "starship"
+
+[[package]]
+id = "jq"
+description = "Lightweight JSON processor"
+brew = "jq"
+winget = "jqlang.jq"
+scoop = "jq"
+apt = "jq"
+dnf = "jq"
+pacman = "jq"
+
+[[package]]
+id = "yq"
+description = "Portable YAML/JSON/XML processor"
+brew = "yq"
+winget = "MikeFarah.yq"
+scoop = "yq"
+pacman = "go-yq"
+
+[[package]]
+id = "curl"
+description = "Command line HTTP client"
+brew = "curl"
+winget = "cURL.cURL"
+scoop = "curl"
+apt = "curl"
+dnf = "curl"
+pacman = "curl"
+
+[[package]]
+id = "wget"
+description = "Network downloader"
+brew = "wget"
+winget = "JernejSimoncic.Wget"
+scoop = "wget"
+apt = "wget"
+dnf = "wget"
+pacman = "wget"
+
+[[package]]
+id = "httpie"
+description = "User-friendly HTTP client"
+brew = "httpie"
+scoop = "httpie"
+apt = "httpie"
+pacman = "httpie"
+uv = "httpie"
+
+[[package]]
+id = "neovim"
+description = "Hyperextensible Vim-based text editor"
+brew = "neovim"
+winget = "Neovim.Neovim"
+scoop = "neovim"
+apt = "neovim"
+dnf = "neovim"
+pacman = "neovim"
+
+[[package]]
+id = "tmux"
+description = "Terminal multiplexer"
+brew = "tmux"
+apt = "tmux"
+dnf = "tmux"
+pacman = "tmux"
+
+[[package]]
+id = "htop"
+description = "Interactive process viewer"
+brew = "htop"
+apt = "htop"
+dnf = "htop"
+pacman = "htop"
+
+[[package]]
+id = "btop"
+description = "Modern resource monitor"
+brew = "btop"
+winget = "aristocratos.btop4win"
+scoop = "btop"
+apt = "btop"
+dnf = "btop"
+pacman = "btop"
+
+[[package]]
+id = "tree"
+description = "Directory listing in tree format"
+brew = "tree"
+scoop = "tree"
+apt = "tree"
+dnf = "tree"
+pacman = "tree"
+
+[[package]]
+id = "direnv"
+description = "Unclutter your .profile with directory env vars"
+brew = "direnv"
+scoop = "direnv"
+apt = "direnv"
+dnf = "direnv"
+pacman = "direnv"
+
+[[package]]
+id = "just"
+description = "Modern command runner"
+brew = "just"
+winget = "Casey.Just"
+scoop = "just"
+pacman = "just"
+cargo = "just"
+
+[[package]]
+id = "hyperfine"
+description = "Command-line benchmarking tool"
+brew = "hyperfine"
+winget = "sharkdp.hyperfine"
+scoop = "hyperfine"
+apt = "hyperfine"
+pacman = "hyperfine"
+cargo = "hyperfine"
+
+[[package]]
+id = "tokei"
+description = "Fast code statistics counter"
+brew = "tokei"
+scoop = "tokei"
+pacman = "tokei"
+cargo = "tokei"
+
+[[package]]
+id = "fastfetch"
+description = "Fast system information tool"
+brew = "fastfetch"
+winget = "Fastfetch-cli.Fastfetch"
+scoop = "fastfetch"
+apt = "fastfetch"
+dnf = "fastfetch"
+pacman = "fastfetch"
+
+[[package]]
+id = "age"
+description = "Modern file encryption tool"
+brew = "age"
+winget = "FiloSottile.age"
+scoop = "age"
+apt = "age"
+dnf = "age"
+pacman = "age"
+
+[[package]]
+id = "gnupg"
+description = "GNU Privacy Guard"
+brew = "gnupg"
+winget = "GnuPG.GnuPG"
+scoop = "gpg"
+apt = "gnupg"
+dnf = "gnupg2"
+pacman = "gnupg"
+
+[[package]]
+id = "openssl"
+description = "Cryptography and SSL/TLS toolkit"
+brew = "openssl@3"
+winget = "ShiningLight.OpenSSL"
+scoop = "openssl"
+apt = "openssl"
+dnf = "openssl"
+pacman = "openssl"
+
+# --- Languages & Toolchains ---
+
+[[package]]
+id = "python"
+description = "Python 3 interpreter"
+brew = "python@3.12"
+aliases = ["python", "python3", "python@3.11", "python@3.12", "python@3.13"]
+winget = "Python.Python.3.12"
+scoop = "python"
+apt = "python3"
+dnf = "python3"
+pacman = "python"
+
+[[package]]
+id = "uv"
+description = "Extremely fast Python package and project manager"
+brew = "uv"
+winget = "astral-sh.uv"
+scoop = "uv"
+pacman = "uv"
+cargo = "uv"
+
+[[package]]
+id = "ruff"
+description = "Extremely fast Python linter and formatter"
+brew = "ruff"
+winget = "astral-sh.ruff"
+scoop = "ruff"
+pacman = "ruff"
+uv = "ruff"
+
+[[package]]
+id = "pipx"
+description = "Install and run Python CLI apps in isolated environments"
+brew = "pipx"
+scoop = "pipx"
+apt = "pipx"
+dnf = "pipx"
+pacman = "python-pipx"
+
+[[package]]
+id = "pyenv"
+description = "Python version management"
+brew = "pyenv"
+scoop = "pyenv"
+pacman = "pyenv"
+
+[[package]]
+id = "poetry"
+description = "Python dependency management and packaging"
+brew = "poetry"
+scoop = "poetry"
+pacman = "python-poetry"
+uv = "poetry"
+
+[[package]]
+id = "nodejs"
+description = "Node.js JavaScript runtime"
+brew = "node"
+aliases = ["node", "node@20", "node@22", "nodejs"]
+winget = "OpenJS.NodeJS.LTS"
+scoop = "nodejs-lts"
+apt = "nodejs"
+dnf = "nodejs"
+pacman = "nodejs"
+
+[[package]]
+id = "fnm"
+description = "Fast and simple Node.js version manager"
+brew = "fnm"
+winget = "Schniz.fnm"
+scoop = "fnm"
+cargo = "fnm"
+
+[[package]]
+id = "pnpm"
+description = "Fast, disk space efficient npm package manager"
+brew = "pnpm"
+winget = "pnpm.pnpm"
+scoop = "pnpm"
+pacman = "pnpm"
+npm = "pnpm"
+
+[[package]]
+id = "yarn"
+description = "JavaScript package manager"
+brew = "yarn"
+winget = "Yarn.Yarn"
+scoop = "yarn"
+pacman = "yarn"
+npm = "yarn"
+
+[[package]]
+id = "bun"
+description = "All-in-one JavaScript runtime & toolkit"
+brew = "oven-sh/bun/bun"
+aliases = ["bun"]
+winget = "Oven-sh.Bun"
+scoop = "bun"
+
+[[package]]
+id = "deno"
+description = "Secure runtime for JavaScript and TypeScript"
+brew = "deno"
+winget = "DenoLand.Deno"
+scoop = "deno"
+pacman = "deno"
+
+[[package]]
+id = "mise"
+description = "Polyglot runtime & tool version manager"
+brew = "mise"
+winget = "jdx.mise"
+scoop = "mise"
+pacman = "mise"
+cargo = "mise"
+
+[[package]]
+id = "go"
+description = "Go programming language"
+brew = "go"
+aliases = ["golang"]
+winget = "GoLang.Go"
+scoop = "go"
+apt = "golang-go"
+dnf = "golang"
+pacman = "go"
+
+[[package]]
+id = "rustup"
+description = "Rust toolchain installer"
+brew = "rustup"
+aliases = ["rustup-init"]
+winget = "Rustlang.Rustup"
+scoop = "rustup"
+pacman = "rustup"
+
+[[package]]
+id = "cmake"
+description = "Cross-platform build system generator"
+brew = "cmake"
+winget = "Kitware.CMake"
+scoop = "cmake"
+apt = "cmake"
+dnf = "cmake"
+pacman = "cmake"
+
+[[package]]
+id = "ninja"
+description = "Small build system with a focus on speed"
+brew = "ninja"
+winget = "Ninja-build.Ninja"
+scoop = "ninja"
+apt = "ninja-build"
+dnf = "ninja-build"
+pacman = "ninja"
+
+[[package]]
+id = "llvm"
+description = "LLVM compiler infrastructure"
+brew = "llvm"
+winget = "LLVM.LLVM"
+scoop = "llvm"
+apt = "llvm"
+dnf = "llvm"
+pacman = "llvm"
+
+[[package]]
+id = "protobuf"
+description = "Protocol Buffers compiler"
+brew = "protobuf"
+winget = "Google.Protobuf"
+scoop = "protobuf"
+apt = "protobuf-compiler"
+dnf = "protobuf-compiler"
+pacman = "protobuf"
+
+# --- Containers, Cloud & Databases ---
+
+[[package]]
+id = "docker"
+description = "Docker Desktop / Engine"
+brew_cask = "docker"
+aliases = ["docker", "docker-desktop"]
+winget = "Docker.DockerDesktop"
+apt = "docker.io"
+dnf = "docker"
+pacman = "docker"
+
+[[package]]
+id = "colima"
+description = "Container runtimes on macOS/Linux"
+brew = "colima"
+
+[[package]]
+id = "kubectl"
+description = "Kubernetes CLI"
+brew = "kubernetes-cli"
+aliases = ["kubectl"]
+winget = "Kubernetes.kubectl"
+scoop = "kubectl"
+pacman = "kubectl"
+
+[[package]]
+id = "helm"
+description = "Kubernetes package manager"
+brew = "helm"
+winget = "Helm.Helm"
+scoop = "helm"
+pacman = "helm"
+
+[[package]]
+id = "terraform"
+description = "Infrastructure as Code tool"
+brew = "terraform"
+winget = "Hashicorp.Terraform"
+scoop = "terraform"
+pacman = "terraform"
+
+[[package]]
+id = "awscli"
+description = "AWS Command Line Interface"
+brew = "awscli"
+winget = "Amazon.AWSCLI"
+scoop = "aws"
+apt = "awscli"
+dnf = "awscli"
+pacman = "aws-cli-v2"
+
+[[package]]
+id = "postgresql"
+description = "PostgreSQL database"
+brew = "postgresql@16"
+aliases = ["postgresql", "postgresql@15", "postgresql@16", "postgresql@17"]
+winget = "PostgreSQL.PostgreSQL.16"
+scoop = "postgresql"
+apt = "postgresql"
+dnf = "postgresql"
+pacman = "postgresql"
+
+[[package]]
+id = "redis"
+description = "In-memory key-value store"
+brew = "redis"
+apt = "redis-server"
+dnf = "redis"
+pacman = "redis"
+
+[[package]]
+id = "sqlite"
+description = "SQLite database CLI"
+brew = "sqlite"
+winget = "SQLite.SQLite"
+scoop = "sqlite"
+apt = "sqlite3"
+dnf = "sqlite"
+pacman = "sqlite"
+
+[[package]]
+id = "ffmpeg"
+description = "Audio/video processing framework"
+brew = "ffmpeg"
+winget = "Gyan.FFmpeg"
+scoop = "ffmpeg"
+apt = "ffmpeg"
+dnf = "ffmpeg"
+pacman = "ffmpeg"
+
+[[package]]
+id = "imagemagick"
+description = "Image manipulation suite"
+brew = "imagemagick"
+winget = "ImageMagick.ImageMagick"
+scoop = "imagemagick"
+apt = "imagemagick"
+dnf = "ImageMagick"
+pacman = "imagemagick"
+
+[[package]]
+id = "ollama"
+description = "Run local LLMs"
+brew = "ollama"
+brew_cask = "ollama-app"
+aliases = ["ollama", "ollama-app"]
+winget = "Ollama.Ollama"
+pacman = "ollama"
+
+[[package]]
+id = "libreoffice"
+description = "Free and open-source office suite"
+brew_cask = "libreoffice"
+winget = "TheDocumentFoundation.LibreOffice"
+scoop = "libreoffice"
+apt = "libreoffice"
+dnf = "libreoffice"
+pacman = "libreoffice-fresh"
+
+[[package]]
+id = "gcloud-cli"
+description = "Google Cloud CLI"
+brew_cask = "gcloud-cli"
+aliases = ["google-cloud-sdk"]
+winget = "Google.CloudSDK"
+scoop = "gcloud"
+
+# --- Desktop Apps, IDEs & Terminals ---
+
+[[package]]
+id = "vscode"
+description = "Visual Studio Code"
+brew_cask = "visual-studio-code"
+aliases = ["code", "vscode"]
+winget = "Microsoft.VisualStudioCode"
+scoop = "vscode"
+
+[[package]]
+id = "cursor"
+description = "Cursor AI Code Editor"
+brew_cask = "cursor"
+winget = "Anysphere.Cursor"
+
+[[package]]
+id = "jetbrains-toolbox"
+description = "JetBrains Toolbox App"
+brew_cask = "jetbrains-toolbox"
+winget = "JetBrains.Toolbox"
+
+[[package]]
+id = "wezterm"
+description = "GPU-accelerated cross-platform terminal"
+brew_cask = "wezterm"
+winget = "wez.wezterm"
+scoop = "wezterm"
+pacman = "wezterm"
+
+[[package]]
+id = "alacritty"
+description = "Cross-platform GPU terminal emulator"
+brew_cask = "alacritty"
+winget = "Alacritty.Alacritty"
+scoop = "alacritty"
+apt = "alacritty"
+dnf = "alacritty"
+pacman = "alacritty"
+
+[[package]]
+id = "ghostty"
+description = "Fast native terminal emulator"
+brew_cask = "ghostty"
+pacman = "ghostty"
+
+[[package]]
+id = "google-chrome"
+description = "Google Chrome browser"
+brew_cask = "google-chrome"
+winget = "Google.Chrome"
+scoop = "googlechrome"
+
+[[package]]
+id = "firefox"
+description = "Mozilla Firefox browser"
+brew_cask = "firefox"
+winget = "Mozilla.Firefox"
+scoop = "firefox"
+apt = "firefox"
+dnf = "firefox"
+pacman = "firefox"
+
+[[package]]
+id = "postman"
+description = "API development & testing client"
+brew_cask = "postman"
+winget = "Postman.Postman"
+scoop = "postman"
+
+[[package]]
+id = "obsidian"
+description = "Local-first Markdown knowledge base"
+brew_cask = "obsidian"
+winget = "Obsidian.Obsidian"
+scoop = "obsidian"
+
+[[package]]
+id = "notion"
+description = "Workspace & notes app"
+brew_cask = "notion"
+winget = "Notion.Notion"
+
+[[package]]
+id = "tailscale"
+description = "Zero-config mesh VPN"
+brew_cask = "tailscale"
+aliases = ["tailscale"]
+winget = "tailscale.tailscale"
+pacman = "tailscale"
+
+[[package]]
+id = "1password-cli"
+description = "1Password CLI"
+brew_cask = "1password-cli"
+winget = "AgileBits.1Password.CLI"
+scoop = "1password-cli"
+
+[[package]]
+id = "bitwarden"
+description = "Open-source password manager"
+brew_cask = "bitwarden"
+winget = "Bitwarden.Bitwarden"
+
+[[package]]
+id = "wireshark"
+description = "Network protocol analyzer"
+brew_cask = "wireshark"
+winget = "WiresharkFoundation.Wireshark"
+apt = "wireshark"
+pacman = "wireshark-qt"
+
+[[package]]
+id = "dbeaver"
+description = "Universal database tool"
+brew_cask = "dbeaver-community"
+winget = "dbeaver.dbeaver"
+scoop = "dbeaver"
+
+[[package]]
+id = "clash-verge"
+description = "Cross-platform proxy GUI client"
+brew_cask = "clash-verge-rev"
+winget = "ClashVergeRev.ClashVergeRev"
+
+# --- Additional Common Developer Tools ---
+
+[[package]]
+id = "aria2"
+description = "Lightweight multi-protocol download utility"
+brew = "aria2"
+winget = "aria2.aria2"
+scoop = "aria2"
+apt = "aria2"
+dnf = "aria2"
+pacman = "aria2"
+
+[[package]]
+id = "nmap"
+description = "Network discovery and security auditing tool"
+brew = "nmap"
+winget = "Insecure.Nmap"
+scoop = "nmap"
+apt = "nmap"
+dnf = "nmap"
+pacman = "nmap"
+
+[[package]]
+id = "mysql"
+description = "MySQL relational database"
+brew = "mysql"
+aliases = ["mysql@8.0", "mysql@8.4"]
+winget = "Oracle.MySQL"
+scoop = "mysql"
+apt = "mysql-server"
+dnf = "mysql-server"
+pacman = "mysql"
+
+[[package]]
+id = "openjdk"
+description = "OpenJDK Java Development Kit"
+brew = "openjdk@21"
+aliases = ["openjdk", "openjdk@17", "openjdk@21", "java"]
+winget = "EclipseAdoptium.Temurin.21.JDK"
+scoop = "temurin21-jdk"
+apt = "openjdk-21-jdk"
+dnf = "java-21-openjdk-devel"
+pacman = "jdk21-openjdk"
+
+[[package]]
+id = "typst"
+description = "Modern markup-based typesetting system"
+brew = "typst"
+winget = "Typst.Typst"
+scoop = "typst"
+pacman = "typst"
+cargo = "typst-cli"
+
+[[package]]
+id = "zstd"
+description = "Fast lossless compression algorithm"
+brew = "zstd"
+winget = "Facebook.Zstandard"
+scoop = "zstd"
+apt = "zstd"
+dnf = "zstd"
+pacman = "zstd"
+
+[[package]]
+id = "nvm"
+description = "Node Version Manager"
+brew = "nvm"
+winget = "CoreyButler.NVMforWindows"
+scoop = "nvm"
+
+[[package]]
+id = "openssh"
+description = "OpenSSH client & tools"
+brew = "openssh"
+winget = "Microsoft.OpenSSH.Beta"
+scoop = "openssh"
+apt = "openssh-client"
+dnf = "openssh-clients"
+pacman = "openssh"
+
+[[package]]
+id = "poppler"
+description = "PDF rendering library & CLI tools"
+brew = "poppler"
+scoop = "poppler"
+apt = "poppler-utils"
+dnf = "poppler-utils"
+pacman = "poppler"
+
+[[package]]
+id = "wireguard"
+description = "Fast, modern VPN tunnel"
+brew = "wireguard-tools"
+aliases = ["wireguard-tools"]
+winget = "WireGuard.WireGuard"
+apt = "wireguard-tools"
+dnf = "wireguard-tools"
+pacman = "wireguard-tools"
+
+[[package]]
+id = "rsync"
+description = "Fast incremental file transfer utility"
+brew = "rsync"
+scoop = "rsync"
+apt = "rsync"
+dnf = "rsync"
+pacman = "rsync"
+
+[[package]]
+id = "ncdu"
+description = "NCurses Disk Usage analyzer"
+brew = "ncdu"
+apt = "ncdu"
+dnf = "ncdu"
+pacman = "ncdu"
+
+[[package]]
+id = "jetbrains-mono-font"
+description = "JetBrains Mono developer font"
+brew_cask = "font-jetbrains-mono"
+aliases = ["font-jetbrains-mono", "font-jetbrains-mono-nerd-font"]
+scoop = "JetBrainsMono-NF"
+pacman = "ttf-jetbrains-mono"

@@ -1,0 +1,14 @@
+[package]
+name = "move-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+move-core = { path = "../move-core" }
+move-registry = { path = "../move-registry" }
+serde.workspace = true
+serde_json.workspace = true
+which.workspace = true

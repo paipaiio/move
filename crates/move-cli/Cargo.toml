@@ -1,0 +1,18 @@
+[package]
+name = "move-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "move"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+move-core = { path = "../move-core" }
+move-providers = { path = "../move-providers" }
+move-registry = { path = "../move-registry" }
+move-tui = { path = "../move-tui" }
+owo-colors.workspace = true
