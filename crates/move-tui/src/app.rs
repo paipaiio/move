@@ -391,10 +391,8 @@ fn event_loop(
                     return Ok(outcome);
                 }
             }
-            Event::Mouse(mouse) => {
-                if state.modal.is_none() {
-                    handle_mouse(state, mouse);
-                }
+            Event::Mouse(mouse) if state.modal.is_none() => {
+                handle_mouse(state, mouse);
             }
             _ => {}
         }
