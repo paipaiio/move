@@ -1,73 +1,45 @@
-use move_core::manifest::GitRepoWarning;
 use std::path::Path;
 use std::process::Command;
 
-/// Audits immediate (and 2-level nested) git repositories inside `workspace_dir`
-/// to warn about uncommitted changes or unpushed commits before wiping an old machine.
-pub fn audit_workspace_git_repos(workspace_dir: &Path) -> Vec<GitRepoWarning> {
-    let mut warnings = Vec::new();
+#[derive(Debug)]
+pub struct WorkspaceGitWarning {
+    pub path: std::path::PathBuf,
+    pub dirty_files: Option<usize>,
+    pub unpushed_commits: Option<usize>,
+}
+
+/// Reports workspace risks locally. A failed Git check is unknown, not zero.
+pub fn audit_workspace_git_repos(workspace_dir: &Path) -> Vec<WorkspaceGitWarning> {
     let mut repo_dirs = Vec::new();
     collect_git_repos(workspace_dir, 0, 2, &mut repo_dirs);
 
-    for repo in repo_dirs {
-        let status_out = Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&repo)
-            .output();
-        let dirty_files = status_out
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .count()
-            })
-            .unwrap_or(0);
+    repo_dirs
+        .into_iter()
+        .filter_map(|path| {
+            let dirty_files = git_output(&path, &["status", "--porcelain"])
+                .map(|out| out.lines().filter(|line| !line.trim().is_empty()).count());
+            let unpushed_commits = git_output(&path, &["rev-list", "@{u}..HEAD", "--count"])
+                .and_then(|out| out.trim().parse().ok());
 
-        let unpushed_out = Command::new("git")
-            .args(["rev-list", "@{u}..HEAD", "--count"])
-            .current_dir(&repo)
-            .output();
-        let unpushed_commits = unpushed_out
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-            })
-            .unwrap_or(0);
-
-        if dirty_files > 0 || unpushed_commits > 0 {
-            let remote_url = Command::new("git")
-                .args(["config", "--get", "remote.origin.url"])
-                .current_dir(&repo)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty());
-
-            let branch = Command::new("git")
-                .args(["branch", "--show-current"])
-                .current_dir(&repo)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty());
-
-            warnings.push(GitRepoWarning {
-                path: repo.to_string_lossy().to_string(),
-                remote_url,
-                branch,
+            (dirty_files != Some(0) || unpushed_commits != Some(0)).then_some(WorkspaceGitWarning {
+                path,
                 dirty_files,
                 unpushed_commits,
-            });
-        }
-    }
+            })
+        })
+        .collect()
+}
 
-    warnings
+fn git_output(repo: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn collect_git_repos(

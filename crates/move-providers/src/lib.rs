@@ -46,6 +46,7 @@ pub fn all_providers() -> Vec<Box<dyn Provider>> {
 pub struct FullScanReport {
     pub scanned_providers: Vec<(String, usize)>,
     pub warnings: Vec<String>,
+    pub git_warnings: Vec<assets::git_audit::WorkspaceGitWarning>,
 }
 
 /// Scans all available providers on the current machine and enriches every item
@@ -91,7 +92,7 @@ pub fn scan_machine(
     }
 
     if let Some(ws) = workspace_dir {
-        manifest.git_warnings = assets::git_audit::audit_workspace_git_repos(ws);
+        report.git_warnings = assets::git_audit::audit_workspace_git_repos(ws);
     }
 
     (manifest, report)

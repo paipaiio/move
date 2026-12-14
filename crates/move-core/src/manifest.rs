@@ -115,7 +115,8 @@ pub struct MoveManifest {
     pub items: Vec<PackageItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conda_envs: Vec<CondaEnvSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Accept legacy manifests, but do not re-export their local Git metadata.
+    #[serde(default, skip_serializing)]
     pub git_warnings: Vec<GitRepoWarning>,
 }
 
@@ -139,7 +140,7 @@ impl MoveManifest {
             }
         }
         let serialized = toml::to_string_pretty(self).context("failed to serialize manifest")?;
-        let header = "# Move Developer Environment Manifest\n# Edit freely, commit to Git, or run `move plan <file>` on your new machine.\n\n";
+        let header = "# Move Developer Environment Manifest\n# Review before sharing. Run `move plan <file>` on your new machine.\n\n";
         std::fs::write(path, format!("{header}{serialized}"))
             .with_context(|| format!("failed to write manifest to {}", path.display()))?;
         Ok(())

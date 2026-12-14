@@ -74,6 +74,8 @@ move scan --tui -o move-manifest.toml
 move scan --tui --workspace ~/Projects -o move-manifest.toml
 ```
 
+Git 巡检提示仅显示在终端，不写入清单。未配置上游或 Git 检查失败时，未推送状态会标为无法确认；重装前仍应核对远端或备份本地分支。
+
 也可以随时用 TUI 重新打开已有清单：
 
 ```sh

@@ -42,7 +42,7 @@ enum Commands {
         #[arg(long, value_delimiter = ',')]
         only: Option<Vec<String>>,
 
-        /// 可选：巡检代码工作区目录，提醒未提交/未推送的 Git 仓库
+        /// 可选：巡检代码工作区目录，Git 提示仅显示在终端
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
@@ -213,17 +213,24 @@ fn cmd_scan(
         }
     }
 
-    if !manifest.git_warnings.is_empty() {
+    if !report.git_warnings.is_empty() {
         println!(
             "\n{}",
             "【Git 工作区风险预警（防止换机丢代码）】".red().bold()
         );
-        for gw in &manifest.git_warnings {
+        for gw in &report.git_warnings {
+            let dirty = gw
+                .dirty_files
+                .map_or_else(|| "无法确认".into(), |n| n.to_string());
+            let unpushed = gw.unpushed_commits.map_or_else(
+                || "无法确认（未设置上游或 Git 检查失败）".into(),
+                |n| n.to_string(),
+            );
             println!(
                 "  ⚠ {} (未提交文件: {}, 未推送提交: {})",
-                gw.path.yellow(),
-                gw.dirty_files,
-                gw.unpushed_commits
+                gw.path.display().to_string().yellow(),
+                dirty,
+                unpushed
             );
         }
     }
