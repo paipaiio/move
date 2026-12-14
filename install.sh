@@ -5,6 +5,13 @@ REPO="paipaiio/move"
 BIN_NAME="move"
 INSTALL_DIR="${MOVE_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${MOVE_VERSION:-latest}"
+AUTO_YES="${MOVE_YES:-0}"
+
+for arg in "$@"; do
+    case "$arg" in
+        -y|--yes) AUTO_YES=1 ;;
+    esac
+done
 
 detect_target() {
     os="$(uname -s)"
@@ -31,6 +38,27 @@ detect_target() {
     echo "${arch_part}-${os_part}"
 }
 
+confirm_install() {
+    if [ "$AUTO_YES" = "1" ]; then
+        return 0
+    fi
+
+    if [ ! -r /dev/tty ]; then
+        echo "Non-interactive shell detected. Set MOVE_YES=1 (or pass -y) to confirm installation." >&2
+        exit 1
+    fi
+
+    printf "确认开始安装 Move 吗？ [y/N]: " >/dev/tty
+    read -r answer </dev/tty || answer=""
+    case "$answer" in
+        y|Y|yes|YES|Yes) return 0 ;;
+        *)
+            echo "已取消安装（未对系统做任何改动）。"
+            exit 0
+            ;;
+    esac
+}
+
 main() {
     target="$(detect_target)"
     archive="${BIN_NAME}-${target}.tar.gz"
@@ -41,11 +69,18 @@ main() {
         url="https://github.com/${REPO}/releases/download/${VERSION}/${archive}"
     fi
 
+    echo "Move 安装计划:"
+    echo "  目标平台: ${target}"
+    echo "  安装版本: ${VERSION}"
+    echo "  安装位置: ${INSTALL_DIR}/${BIN_NAME}"
+    echo ""
+
+    confirm_install
+
     tmp_dir="$(mktemp -d)"
     trap 'rm -rf "$tmp_dir"' EXIT
 
-    echo "Installing Move (${VERSION}) for ${target}..."
-    echo "Downloading ${url}"
+    echo "Downloading ${url}..."
 
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL "$url" -o "${tmp_dir}/${archive}"
@@ -61,16 +96,17 @@ main() {
     mv "${tmp_dir}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
     chmod +x "${INSTALL_DIR}/${BIN_NAME}"
 
+    installed_ver="$("${INSTALL_DIR}/${BIN_NAME}" --version 2>/dev/null || echo "${BIN_NAME}")"
     echo ""
-    echo "Move installed successfully to: ${INSTALL_DIR}/${BIN_NAME}"
+    echo "✓ ${installed_ver} 已安装至: ${INSTALL_DIR}/${BIN_NAME}"
 
     case ":${PATH}:" in
         *":${INSTALL_DIR}:"*)
-            echo "Run 'move doctor' or 'move scan --tui' to get started."
+            echo "运行 'move doctor' 或 'move scan --tui' 开始使用（后续更新直接运行 'move update'）。"
             ;;
         *)
             echo ""
-            echo "Add the following line to your shell profile (~/.zshrc or ~/.bashrc):"
+            echo "请将以下路径加入 ~/.zshrc 或 ~/.bashrc："
             echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
             ;;
     esac

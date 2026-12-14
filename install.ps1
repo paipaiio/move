@@ -1,10 +1,11 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $Repo = "paipaiio/move"
 $BinName = "move.exe"
 $AliasBin = "move-env.exe"
 $Version = if ($env:MOVE_VERSION) { $env:MOVE_VERSION } else { "latest" }
 $InstallDir = if ($env:MOVE_INSTALL_DIR) { $env:MOVE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\move\bin" }
+$AutoYes = ($env:MOVE_YES -eq "1")
 
 $Arch = $env:PROCESSOR_ARCHITECTURE
 switch ($Arch) {
@@ -20,13 +21,30 @@ if ($Version -eq "latest") {
     $Url = "https://github.com/$Repo/releases/download/$Version/$Archive"
 }
 
+Write-Host "Move 安装计划:" -ForegroundColor Cyan
+Write-Host "  目标平台: $Target"
+Write-Host "  安装版本: $Version"
+Write-Host "  安装目录: $InstallDir"
+Write-Host "  将执行的操作:"
+Write-Host "    1. 下载并安装 move.exe 与 move-env.exe"
+Write-Host "    2. 将安装目录加入用户 PATH"
+Write-Host "    3. 在 PowerShell `$PROFILE 中解除 'move -> Move-Item' 别名冲突（Move-Item / mv 照常可用）"
+Write-Host ""
+
+if (-not $AutoYes) {
+    $Answer = Read-Host "确认开始安装 Move 吗？ [y/N]"
+    if ($Answer -notin @("y", "Y", "yes", "YES", "Yes")) {
+        Write-Host "已取消安装（未对系统做任何改动）。" -ForegroundColor Yellow
+        return
+    }
+}
+
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("move-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
 try {
     $ZipPath = Join-Path $TmpDir $Archive
-    Write-Host "Installing Move ($Version) for $Target..." -ForegroundColor Cyan
-    Write-Host "Downloading $Url"
+    Write-Host "Downloading $Url..." -ForegroundColor Cyan
     Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
 
     Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
@@ -37,7 +55,6 @@ try {
     $DstAlias = Join-Path $InstallDir $AliasBin
 
     Copy-Item -Path $SrcExe -Destination $DstExe -Force
-    # Keep move-env.exe as a fallback for CMD (where `move` is an internal shell keyword)
     Copy-Item -Path $SrcExe -Destination $DstAlias -Force
 
     # Add InstallDir to User PATH
@@ -53,8 +70,7 @@ try {
         $env:Path = "$InstallDir;$env:Path"
     }
 
-    # Fix PowerShell built-in alias conflict (`move` -> `Move-Item`) so typing `move` works directly!
-    # (`Move-Item`, `mv`, and `mi` remain completely untouched.)
+    # Fix PowerShell built-in alias conflict (`move` -> `Move-Item`)
     if (Test-Path Alias:move) {
         Remove-Item Alias:move -Force -ErrorAction SilentlyContinue
     }
@@ -70,7 +86,6 @@ $MarkerEnd
 "@
 
     $ProfilePaths = @($PROFILE)
-    # Also update PowerShell 7 / Windows PowerShell profile path if distinct
     $DocsDir = [Environment]::GetFolderPath("MyDocuments")
     if ($DocsDir) {
         $Ps5Profile = Join-Path $DocsDir "WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
@@ -99,14 +114,14 @@ $MarkerEnd
     }
 
     Write-Host ""
-    Write-Host "Move installed successfully to: $InstallDir" -ForegroundColor Green
-    Write-Host "PowerShell alias 'move -> Move-Item' has been safely unmasked (Move-Item / mv still work)." -ForegroundColor Cyan
+    Write-Host "✓ Move 已安装至: $InstallDir" -ForegroundColor Green
+    Write-Host "PowerShell 别名 'move -> Move-Item' 已安全解除（Move-Item / mv 仍可正常使用）。" -ForegroundColor Cyan
     Write-Host ""
-    Write-Host "You can now run right away:" -ForegroundColor Yellow
+    Write-Host "现在可以直接运行：" -ForegroundColor Yellow
     Write-Host "  move doctor"
     Write-Host "  move scan --tui"
-    Write-Host "  move restore"
-    Write-Host "(In legacy CMD, use 'move-env' or 'move.exe'.)" -ForegroundColor DarkGray
+    Write-Host "  move update"
+    Write-Host "(传统 CMD 窗口请使用 'move-env' 或 'move.exe'。)" -ForegroundColor DarkGray
 } finally {
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }

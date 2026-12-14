@@ -51,7 +51,7 @@
 curl -fsSL https://raw.githubusercontent.com/paipaiio/move/main/install.sh | sh
 ```
 
-> 默认安装至 `~/.local/bin/move`（可通过 `MOVE_INSTALL_DIR` 自定义目录，通过 `MOVE_VERSION=v0.1.0` 指定版本）。
+> 安装前会先打印安装计划并要求 `[y/N]` 确认；支持 `MOVE_INSTALL_DIR` 自定义目录、`MOVE_VERSION=v0.1.2` 指定版本、`MOVE_YES=1` 跳过确认。
 
 ### Windows (PowerShell)
 
