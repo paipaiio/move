@@ -19,3 +19,4 @@ move-providers = { path = "../move-providers" }
 move-registry = { path = "../move-registry" }
 move-tui = { path = "../move-tui" }
 owo-colors.workspace = true
+which.workspace = true

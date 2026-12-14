@@ -2,5 +2,7 @@
 .move-state.json
 move-manifest.toml
 *.devsnap
+*.zip
+*.tar.gz
 .DS_Store
 竞品分析与产品技术方案报告.md

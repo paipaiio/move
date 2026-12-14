@@ -68,6 +68,9 @@ impl Provider for WingetProvider {
             if let Ok(parsed) = serde_json::from_str::<WingetExport>(&raw) {
                 for src in parsed.sources {
                     for pkg in src.packages {
+                        if is_windows_noise_package(&pkg.id) {
+                            continue;
+                        }
                         out.items.push(PackageItem {
                             name: pkg.id,
                             canonical_id: None,
@@ -86,4 +89,16 @@ impl Provider for WingetProvider {
         let _ = std::fs::remove_file(&tmp);
         Ok(out)
     }
+}
+
+fn is_windows_noise_package(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.starts_with("arp\\")
+        || lower.starts_with("msix\\")
+        || lower.starts_with("microsoft.vclibs")
+        || lower.starts_with("microsoft.ui.xaml")
+        || lower.starts_with("microsoft.windowsappruntime")
+        || lower.starts_with("microsoft.vcredist")
+        || lower.starts_with("microsoft.directx")
+        || lower.starts_with("microsoft.net.native")
 }

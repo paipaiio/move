@@ -50,7 +50,7 @@ impl Provider for PipTopLevelProvider {
             return Ok(out);
         };
 
-        let site_dirs = discover_site_packages(python_exe)?;
+        let site_dirs = discover_site_packages(&python_exe)?;
         if site_dirs.is_empty() {
             return Ok(out);
         }
@@ -89,14 +89,28 @@ impl Provider for PipTopLevelProvider {
     }
 }
 
-fn find_python_exe() -> Option<&'static str> {
-    if which::which("python3").is_ok() {
-        Some("python3")
-    } else if which::which("python").is_ok() {
-        Some("python")
+fn find_python_exe() -> Option<String> {
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &["python", "python3"]
     } else {
-        None
+        &["python3", "python"]
+    };
+
+    for &cand in candidates {
+        if let Ok(path) = which::which(cand) {
+            // Skip Windows Microsoft Store stub executables that open the Store instead of running Python
+            if cfg!(target_os = "windows")
+                && path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("windowsapps")
+            {
+                continue;
+            }
+            return Some(path.to_string_lossy().to_string());
+        }
     }
+    None
 }
 
 fn discover_site_packages(python_exe: &str) -> Result<Vec<PathBuf>> {

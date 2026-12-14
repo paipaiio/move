@@ -1,32 +1,45 @@
+<div align="center">
+
 # Move
 
-<p align="left">
+**告别换电脑重配环境的噩梦——面向 Windows / Linux / macOS 的跨平台开发环境迁移引擎**
+
+*不拷贝臃肿的二进制目录，只提取最纯净的「顶层依赖清单」，跨系统翻译包名后在新机上一键干净重建。*
+
+<p>
   <a href="https://github.com/paipaiio/move/actions/workflows/ci.yml"><img src="https://github.com/paipaiio/move/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/paipaiio/move/actions/workflows/release.yml"><img src="https://github.com/paipaiio/move/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
-  <a href="https://github.com/paipaiio/move/releases"><img src="https://img.shields.io/github/v/release/paipaiio/move?include_prereleases" alt="Latest Release" /></a>
+  <a href="https://github.com/paipaiio/move/releases/latest"><img src="https://img.shields.io/github/v/release/paipaiio/move?color=00bcd4&label=release" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="Platforms" />
+  <img src="https://img.shields.io/badge/rust-single%20binary%20~1.2MB-orange" alt="Single Binary" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
-**Move** 是一款用 **Rust** 编写的跨平台（**Windows / Linux / macOS**）开发环境迁移工具（单文件 CLI + 交互式 TUI）。
+[一键安装](#-一键安装) · [为什么选 Move](#-为什么选-move) · [快速上手](#-30-秒快速上手) · [TUI 交互指南](#-三栏交互式-tui) · [生态支持](#-支持生态矩阵) · [参与贡献](#-为跨平台映射库做贡献)
 
-> **核心理念：不拷贝臃肿的二进制目录，而是扫描并提取最纯净的「顶层依赖清单」，跨系统翻译包名后，在新电脑上一键干净重建。**
+</div>
 
 ---
 
-## 为什么做 Move？
+## 为什么选 Move？
 
-换电脑时，程序员最头疼的往往不是重装一两个软件，而是面对一台用了一两年的“脏环境”：
-- **没有提前写 Dotfiles / Nix**：90% 的工具要求你事前自律维护声明式配置，但大多数人直到换机那天才开始发愁。
-- **Python 依赖一团乱麻**：直接 `pip freeze` 会吐出上百个传递依赖和系统专属包（如 macOS 的 `pyobjc`、Windows 的 `pywin32`），换个系统直接报错。
-- **跨 OS 包名不互通**：macOS `brew` 里的 `ripgrep` / `fd` / `gcloud-cli`，到了 Windows `winget` 里叫 `BurntSushi.ripgrep.MSVC` / `sharkdp.fd` / `Google.CloudSDK`。
-- **脆弱的一键脚本**：装到一半断网或单个包编译失败就中断全场，无法断点续传。
+绝大多数环境管理工具（`Nix`、`chezmoi`、`mise`、`Brewfile`）都假设你**几个月前就自律地写好了声明式配置**。但 90% 的程序员直到换新电脑那一天，面对的都是一台用了两三年的“脏环境”：
 
-**Move 的解决方式**：
-1. **单文件、零运行时依赖**：Rust 静态编译，新裸机无需预装 Python / Node 即可直接运行。
-2. **Python 依赖图去噪**：直接解析 `site-packages/*.dist-info/METADATA` 构建有向依赖图，仅提取入度为 0 的顶层手动安装包，自动剔除传递依赖与平台不兼容包。
-3. **跨 OS 规范映射引擎**：内置跨平台包映射库（`brew` / `brew-cask` / `winget` / `scoop` / `apt` / `dnf` / `pacman` / `uv` / `npm` / `cargo`），支持自定义映射并持久记住到个人映射库。
-4. **自适应三栏交互式 TUI**：支持键盘与鼠标（左键点选、**右键切区**、滚轮滚动），左侧分类、中间表格、右侧实时预览 **macOS / Windows / Linux** 三平台映射结果。
-5. **DAG 阶段重建 + 断点续传**：按 `系统包 → 语言运行时 → Python/Node/Rust/Go 全局包 → IDE 插件` 分层安装，单包失败不阻塞全场，`--resume` 断点续跑。
+- 随手装了几十个 `pip` / `conda` / `npm -g` / `brew` 包，**根本记不清自己主动装过哪些**；
+- 粗暴 `pip freeze` 会把上百个传递依赖和系统专属包（如 `pyobjc`、`pywin32`）全倒出来，跨平台必炸；
+- 从 macOS 换到 Windows 或 Linux，同一个工具在不同包管理器里名字完全不同（如 `ripgrep` → `BurntSushi.ripgrep.MSVC`、`fd` → `fd-find`）；
+- 自己写的一键安装脚本跑到一半断网或编译报错就中断全场，既没预览也不能断点续传。
+
+**Move 专为“零前置准备、事后无痛搬家”而生：**
+
+| 维度 | 手动重装 / Shell 脚本 | `pip freeze` + 整机拷贝 | `Nix` / `chezmoi` | **Move** |
+| :--- | :---: | :---: | :---: | :---: |
+| **无需事前维护配置，旧机即扫即走** | ✗ | △ | ✗（强依赖事前声明） | **✓ 一键深度体检** |
+| **零运行时依赖（裸机免装 Python/Node）** | ✓ | ✗ | ✓ | **✓ Rust 单文件 (~1.2MB)** |
+| **Python / Brew 顶层依赖去噪** | ✗ | ✗（污染严重） | ✓ | **✓ 依赖图分析 + 收据直读** |
+| **Win / Mac / Linux 跨系统包名翻译** | ✗ | ✗ | △（原生 Win 弱） | **✓ 规范映射库 + 个人覆盖** |
+| **可视化瘦身 & 跨平台实时预览** | ✗ | ✗ | ✗ | **✓ 三栏 TUI（支持鼠键）** |
+| **单包失败隔离 + 断点续传** | ✗ | ✗ | △ | **✓ DAG 分层 + `--resume`** |
 
 ---
 
@@ -38,141 +51,245 @@
 curl -fsSL https://raw.githubusercontent.com/paipaiio/move/main/install.sh | sh
 ```
 
+> 安装前会先打印安装计划并要求 `[y/N]` 确认；支持 `MOVE_INSTALL_DIR` 自定义目录、`MOVE_VERSION=v0.1.2` 指定版本、`MOVE_YES=1` 跳过确认。
+
 ### Windows (PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/paipaiio/move/main/install.ps1 | iex
 ```
 
-> **Windows 提示**：由于 PowerShell / CMD 内置了 `move` 命令，安装脚本会同时安装 `move.exe` 和 `move-env.exe`。在 Windows 终端中推荐使用 `move-env`（或直接调用 `move.exe`）。
+> **Windows 命令提示**：安装脚本会自动把 Move 加入 `PATH`，并安全解除 PowerShell 里 `move -> Move-Item` 的默认别名冲突（`Move-Item` 与 `mv` 照常可用），**装完在当前窗口直接输入 `move` 即可运行**！（传统 CMD 窗口请使用 `move-env` 或 `move.exe`。）
 
-### 从源码安装（Cargo）
+### 其他安装方式
 
+<details>
+<summary>使用 Cargo 从源码编译安装 / 手动下载预编译压缩包</summary>
+
+**通过 Cargo 安装：**
 ```sh
 cargo install --git https://github.com/paipaiio/move move-cli
 ```
 
+**手动下载二进制：**
+前往 [Releases 页面](https://github.com/paipaiio/move/releases/latest) 下载对应架构包（提供 `SHA256SUMS.txt` 校验）：
+- macOS：`aarch64-apple-darwin` (Apple Silicon) / `x86_64-apple-darwin` (Intel)
+- Linux：`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`
+- Windows：`x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`
+
+</details>
+
 ---
 
-## 快速上手
+## 30 秒快速上手
 
-### 1. 环境体检
-
-查看当前系统的编译链、可用包管理器和已探测到的生态：
+### 第一步：在旧电脑上扫描与瘦身
 
 ```sh
+# 1. 查看当前机器探测到的包管理器、运行时与编译链
 move doctor
-```
 
-### 2. 旧机扫描并进入 TUI 勾选瘦身
+# 2. 扫描最小顶层清单，并打开三栏 TUI 勾选瘦身
+#    默认保存到 ~/.move/move-manifest.toml，也可以用 -o 指定文件或文件夹路径
+move scan --tui
+move scan --tui -o ~/Desktop/backup     # 传入文件夹会自动存为 ~/Desktop/backup/move-manifest.toml
 
-```sh
-# 扫描生成清单并打开三栏交互式 TUI
-move scan --tui -o move-manifest.toml
-
-# 附带巡检代码目录，高亮提醒未提交 / 未推送的 Git 仓库
-move scan --tui --workspace ~/Projects -o move-manifest.toml
+# 可选：顺便巡检代码目录，换机前高亮提醒未 commit / 未 push 的 Git 仓库
+move scan --tui --workspace ~/Projects
 ```
 
 Git 巡检提示仅显示在终端，不写入清单。未配置上游或 Git 检查失败时，未推送状态会标为无法确认；重装前仍应核对远端或备份本地分支。
 
-也可以随时用 TUI 重新打开已有清单：
+生成的 `move-manifest.toml` 是完全人类可读的纯文本 TOML，你可以随时放进 Git 仓库备份，或用 `move review move-manifest.toml` 重新打开 TUI 微调：
 
-```sh
-move review move-manifest.toml
+```toml
+schema_version = "1.0"
+
+[source]
+os = "macos"
+arch = "aarch64"
+
+[[items]]
+name = "ripgrep"
+canonical_id = "ripgrep"
+provider = "brew"
+category = "system-package"
+version = "15.1.0"
+selected = true
+
+[[items]]
+name = "pandas"
+provider = "pip-top"
+category = "python-package"
+version = "3.0.1"
+selected = true
+note = "依赖图顶层包（已自动过滤 58 个传递/基础依赖）"
 ```
 
-### 3. 预览跨系统迁移计划
+### 第二步：把清单带到新电脑，预览并处理跨系统差异
 
 ```sh
-# 模拟迁移到 Windows
+# 模拟或预览面向目标系统的迁移计划（支持 --modern 开启 uv / fnm 现代工具链升级）
 move plan move-manifest.toml --target-os windows
-
-# 模拟迁移到 Linux (Ubuntu/Debian)，并开启「现代工具链优先」(pyenv/pipx -> uv, nvm -> fnm)
 move plan move-manifest.toml --target-os linux --linux-distro debian --modern
+
+# 如果有未收录的冷门软件，在新机上自动调用原生包管理器搜索候选包并确认
+move resolve move-manifest.toml
 ```
 
-### 4. 处理「待手动映射」项
-
-- **方式 A（推荐，TUI 内处理）**：在 `move review move-manifest.toml` 中按 `f` 仅看待手动映射项，按 `e` 弹出编辑框指定目标包管理器与包名（默认勾选 `Ctrl+G` 自动记住到 `~/.config/move/registry.toml`），或 `Ctrl+X` 直接跳过。
-- **方式 B（新机自动搜索候选包）**：在新电脑上运行：
-  ```sh
-  move resolve move-manifest.toml
-  ```
-  会自动调用本机包管理器（`winget search` / `brew search` / `apt-cache search`）列出候选包，输入数字即可确认。
-- **方式 C（命令行快速补充映射）**：
-  ```sh
-  move map ripgrep
-  move map mytool --set winget:Vendor.MyTool
-  ```
-
-### 5. 新机重建（支持干跑与断点续传）
+### 第三步：新机分层重建（支持干跑与断点续传）
 
 ```sh
-# 演练预览，不实际安装
-move restore move-manifest.toml --dry-run
+# 先演练查看所有将执行的命令，不改动系统（留空自动读取 ~/.move/move-manifest.toml，也可传入文件或文件夹）
+move restore --dry-run
 
-# 正式重建
-move restore move-manifest.toml
+# 正式重建：自动跳过本机已安装软件，安装前会打印摘要并要求 [y/N] 确认（加 -y 跳过确认，-v 看实时日志）
+move restore
+move restore D:\backup -v               # 传入文件夹自动识别其中的 move-manifest.toml
 
-# 如中途断网或部分失败，修复后仅重试失败项
-move restore move-manifest.toml --resume
+# 遇到网络波动或某包失败？修复后断点续跑，自动跳过已成功项
+move restore --resume
 ```
 
 ---
 
-## TUI 交互快捷键
+## 三栏交互式 TUI
+
+运行 `move scan --tui` 或 `move review move-manifest.toml` 后，Move 会根据终端宽度自动启用**三栏主从视图**（窄终端自动降级为两栏 + 底部详情）：
+
+```text
+┌─ 跨平台开发环境迁移清单审查 ─────────────────────────────────────────────────────────────────────┐
+│ Move  macos (aarch64) -> [ windows (t/点击切换) ]   已选: 92/98   |   待手动映射: 4              │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ 资产分类 ─────────┐┌─ ● 全部项目 (98 项) ─────────────────────────┐┌─ 选中项详情 & 三平台映射 ────┐
+│ ▸ 全部项目 (92/98) ││ 选  软件包 / 版本      来源       目标       ││ 软件: ripgrep                │
+│   系统软件 (66/75) ││ [✓] ripgrep@15.1.0    brew      winget:...  ││ 版本: 15.1.0                 │
+│   语言运行时 (2/2)  ││ [✓] fd@10.3.0         brew      winget:...  ││ 来源: brew (系统软件 / CLI)   │
+│   Python 包 (6/6)  ││ [✓] pandas@3.0.1      pip-top   pip:pandas  ││                              │
+│   Node 全局 (13/13)││ [✓] cocoapods         brew      跳过(不兼容) ││ 【三平台映射一览】            │
+│   Rust / Go (5/5)  ││ [✓] my-tool           brew      待手动映射[e]││  macos   brew:ripgrep        │
+│   IDE 插件 (3/3)   ││ ...                                         ││ ▸windows winget:BurntSushi.. │
+│                    ││                                             ││  linux   apt:ripgrep         │
+└────────────────────┘└─────────────────────────────────────────────┘└──────────────────────────────┘
+ 状态  就绪：↑↓ 移动，←→/Tab/鼠标右键 切换区域，点击顶部平台标签或按 t 切换目标系统
+ ↑↓ 移动  ←→/Tab/右键 切区  空格 勾选  t/点顶栏 切平台  e 手动映射  f 仅看待映射  m 现代链  s 保存  q 退出
+```
+
+### 键鼠操作速查
 
 | 操作 | 快捷键 / 鼠标 |
 | :--- | :--- |
-| 上下移动选中项 | `↑` / `↓` 或 `j` / `k` / 鼠标滚轮 |
-| 切换焦点区域（分类栏 ↔ 包列表） | `←` / `→`、`h` / `l`、`Tab` 或 **鼠标右键** |
-| 勾选 / 取消勾选 | `空格` 或 鼠标左键点击复选框 |
-| 切换目标平台预览（macOS / Windows / Linux） | `t` 或 **鼠标左键点击顶部黄色平台标签** |
-| 编辑手动映射 / 自定义命令 | `e`（或对「待手动映射」项直接按 `Enter`） |
-| 仅筛选「待手动映射」项 | `f` |
-| 切换「现代工具链优先」（`uv` / `fnm`） | `m` |
+| 上下移动选项 | `↑` / `↓`、`j` / `k` 或 **鼠标滚轮** |
+| 切换焦点区域（左侧分类 ↔ 中间列表） | `←` / `→`、`h` / `l`、`Tab` 或 **鼠标右键** |
+| 勾选 / 取消勾选 | `空格` 或 **鼠标左键点击复选框 / 再次点击行** |
+| 实时模糊搜索包名 / 来源 | `/`（输入关键字，`Enter` 锁定，`Esc` 清空） |
+| 实时切换目标系统（`macos` / `windows` / `linux`） | `t` 或 **鼠标左键点击顶部黄色平台标签**（Linux 下按 `d` 切发行版） |
+| 打开「手动映射」弹窗（指定包管理器/包名/本机 `Ctrl+S` 搜候选） | `e`（或在待手动映射项上按 `Enter`） |
+| 一键只看待手动映射项（集中清理黄标） | `f` |
+| 切换「现代工具链优先」（`pyenv`/`pipx` → `uv`，`nvm` → `fnm`） | `m` |
 | 当前视图全选 / 全不选 | `a` / `n` |
-| 保存清单并退出 / 取消退出 | `s` / `q` 或 `Esc` |
+| 弹出完整快捷键帮助窗口 | `?` |
+| 保存清单并退出 / 退出（有未保存改动自动防误退提醒） | `s` / `q` 或 `Esc` |
+
+> **提示**：在「手动映射」弹窗中默认勾选了 `Ctrl+G 记住到个人映射库`，确认后会自动写入 `~/.config/move/registry.toml`，以后每次换机自动生效；不想迁的软件按 `Ctrl+X` 即可一键跳过。
 
 ---
 
-## 当前支持的生态 Provider
+## 核心技术亮点
 
-| 层级 | 支持生态 | 最小清单提取策略 |
+1. **Python 依赖图去噪（告别 `pip freeze` 垃圾树）**
+   直接读取本地 `site-packages/*.dist-info/METADATA`（完整兼容 RFC 822 多行头与 PEP 503 名称归一化），在内存中构建依赖有向图，**仅保留入度为 0 的顶层手动安装包**，并自动过滤 `extra == ...` 可选依赖以及跨系统必炸的平台绑定包（`pywin32`、`pyobjc-*`、`dbus-python`、`uvloop` 等）。
+2. **Homebrew 毫秒级离线扫描**
+   不依赖慢速且联网的 Ruby `brew leaves` API 刷新，直接扫描 `Cellar/*/INSTALL_RECEIPT.json` 提取 `installed_on_request == true` 的显式顶层 Formula 及版本号，断网也能毫秒级完成。
+3. **Go 二进制反查安装路径**
+   扫描 `$GOPATH/bin` 下的已编译工具并调用 `go version -m` 提取真实模块路径，还原时直接生成精准的 `go install <module>@latest`。
+4. **三层跨平台包名翻译**
+   优先读取用户显式覆盖（`target_overrides`）与个人映射库（`~/.config/move/registry.toml`）→ 内置规范映射库（`registry/packages.toml`）→ 跨平台语言原语降级（`uv tool` / `npm -g` / `cargo`）→ 本机包管理器实时搜索候选（`move resolve`）。
+
+---
+
+## 支持生态矩阵
+
+| 分类 | 支持工具 / 生态 | 顶层去噪与提取策略 |
 | :--- | :--- | :--- |
-| **系统软件 / CLI** | Homebrew (`brew` / `brew-cask`), WinGet, Scoop, APT, DNF, Pacman | `brew` 直接读取 `INSTALL_RECEIPT.json` 仅取用户显式安装包；`apt-mark showmanual` / `pacman -Qqe` 去噪 |
-| **Python** | `pip`, `uv tool`, `uv python`, `pipx`, `pyenv`, `conda` / `mamba` | 全局 `pip` 依赖图提取入度为 0 顶层包；Conda 使用 `--from-history` |
-| **Node.js** | `fnm`, `nvm`, `volta`, `npm`, `pnpm`, `bun` | 运行时版本 + `--depth=0` 全局 CLI 包 |
-| **Rust / Go** | `cargo install`, `$GOPATH/bin` | Go 工具通过 `go version -m` 反查真实 `go install` 模块路径 |
-| **IDE & 代码巡检** | VS Code, Cursor, Windsurf, Git 工作区 | 导出插件清单 + 巡检未提交 / 未推送的本地 Git 仓库 |
+| **系统软件 / CLI** | Homebrew (`brew` / `brew-cask`), WinGet, Scoop, APT, DNF, Pacman | `INSTALL_RECEIPT.json` / `apt-mark showmanual` / `dnf --userinstalled` / `pacman -Qqe` |
+| **Python 生态** | `pip`, `uv tool`, `uv python`, `pipx`, `pyenv`, `conda` / `mamba` | `dist-info/METADATA` 依赖图提取顶层包；Conda 导出 `--from-history` |
+| **Node.js 生态** | `fnm`, `nvm`, `volta`, `npm`, `pnpm`, `yarn`, `bun` | 运行时版本 + `--depth=0` 全局 CLI 包 |
+| **多语言 / Rust / Go** | `mise`, `cargo install`, `$GOPATH/bin` | `mise ls` + `cargo install --list` + `go version -m` 反查模块路径 |
+| **IDE & 仓库巡检** | VS Code, Cursor, Windsurf, Git 工作区 | `--list-extensions` + 巡检本地未提交 / 未推送的脏仓库 |
 
 ---
 
-## 项目结构
+## CLI 全命令速查
 
-```text
-move/
-├── registry/packages.toml        # 内置跨平台规范包映射库（欢迎 PR 补充！）
-├── install.sh                    # macOS / Linux 一键安装脚本
-├── install.ps1                   # Windows PowerShell 一键安装脚本
-└── crates/
-    ├── move-core/                # Manifest 模型、Preflight 体检、DAG Planner、可续传 Executor
-    ├── move-registry/            # 跨平台映射引擎、个人映射库合并、OS 独占包过滤、本地包搜索
-    ├── move-providers/           # 各平台与语言生态扫描器（含 Python 依赖图去噪）
-    ├── move-tui/                 # Ratatui 自适应三栏 TUI 与手动映射弹窗
-    └── move-cli/                 # CLI 入口
+| 命令 | 说明 |
+| :--- | :--- |
+| `move doctor` | 检测本机 OS/架构、默认 `~/.move/` 路径、前置编译链与可用 Provider |
+| `move scan [-o FILE\|DIR] [--tui] [--only a,b] [--workspace DIR]` | 并行扫描最小顶层清单（默认保存到 `~/.move/move-manifest.toml`，支持传目录） |
+| `move review [MANIFEST\|DIR]` | 用三栏 TUI 打开已有清单（默认 `~/.move/move-manifest.toml`） |
+| `move plan [MANIFEST\|DIR] [--target-os OS] [--linux-distro D] [--modern]` | 预览目标系统的 Preflight 体检与分层安装命令 |
+| `move resolve [MANIFEST\|DIR] [--target-os OS]` | 交互式逐个处理「待手动映射」项（同系统自动搜索候选） |
+| `move restore [MANIFEST\|DIR] [-y] [-v] [--dry-run] [--resume] [--modern]` | 幂等跳过已安装包 + `[y/N]` 确认 + DAG 重建 + 断点续传 |
+| `move map <PKG> [--set provider:pkg]` | 查询或写入跨平台包名映射 |
+| `move update [--check] [--version TAG] [-y]` | 检查并原地自更新到最新 Release（含 SHA256 校验与 Windows `.exe` 热替换） |
+
+---
+
+## 常见问题（FAQ）
+
+<details>
+<summary><b>1. Move 会打包我的 <code>node_modules</code>、<code>venv</code> 或私钥密码吗？</b></summary>
+
+**不会。** Move 坚持只导出纯净的文本依赖清单，在新机上用原生包管理器干净重建，彻底避免跨 CPU 架构（x86 ↔ ARM）和跨操作系统拷贝二进制导致的崩溃。当前 `v0.1.x` 也不采集任何私钥或密码文件；敏感凭证的端到端加密迁移将在 Phase 2 作为显式可选功能提供。
+
+</details>
+
+<details>
+<summary><b>2. 在 Windows 上输入 <code>move</code> 提示“命令语法不正确”或触发了文件移动？</b></summary>
+
+Windows 的 CMD 和 PowerShell 内置了 `move` 命令。使用 `install.ps1` 安装时会自动额外生成一个 **`move-env.exe`**，在 Windows 上直接运行 `move-env doctor` / `move-env scan --tui` 即可（或在 PowerShell 中运行 `Remove-Item Alias:move -Force`）。
+
+</details>
+
+<details>
+<summary><b>3. 新机恢复到一半断网或某个包安装失败怎么办？</b></summary>
+
+Move 在恢复过程中遇到单个包失败不会中断其他步骤，并会把每一步的执行结果持久化到 `.move-state.json`。修好网络或代理后，直接运行 `move restore move-manifest.toml --resume` 即可只重跑失败与未执行项。
+
+</details>
+
+---
+
+## 为跨平台映射库做贡献
+
+Move 的跨平台包名映射全部维护在声明式的 [`registry/packages.toml`](registry/packages.toml) 中。如果你想补充常用开发工具，只需提一个 5 行 TOML 的 PR：
+
+```toml
+[[package]]
+id = "ripgrep"
+description = "Fast recursive line search (rg)"
+brew = "ripgrep"
+winget = "BurntSushi.ripgrep.MSVC"
+scoop = "ripgrep"
+apt = "ripgrep"
+dnf = "ripgrep"
+pacman = "ripgrep"
+cargo = "ripgrep"
 ```
+
+提交前在本地运行 `cargo test --workspace` 即可自动校验格式与解析正确性。
 
 ---
 
 ## 路线图
 
-- [x] Phase 1：单文件跨平台 CLI + 三栏交互式 TUI + Python 依赖图去噪 + 跨 OS 映射引擎 + 断点续传
-- [ ] Phase 2：Dotfiles 与敏感凭证（`.ssh` / `.env`）`age` 端到端加密迁移 + 国内镜像源一键托管
-- [ ] Phase 2：局域网 P2P 配对码直传（`move send` / `move receive <code>`）
-- [ ] Phase 2：AI 工具生态配置迁移（MCP Servers / Agent Skills & Rules / Ollama 模型列表 / JetBrains）
+- **v0.1（已发布）**：零依赖跨平台单文件 CLI + 三栏自适应 TUI + Python 依赖图去噪 + 跨 OS 映射引擎 + DAG 断点续传 + 全平台 GitHub Actions 自动发布
+- **v0.2（规划中）**：
+  - 并行扫描提速 + `restore` 幂等跳过已安装包 + 子进程实时进度流
+  - TUI 内置 `/` 关键字搜索 + 弹窗内直接搜索本地候选包 + Linux 发行版预览切换
+  - Dotfiles、国内镜像源（`pip`/`npm`/`cargo`/`go`）与 AI 工具配置（MCP / Skills / Ollama）扫描迁移
+  - `age` 端到端加密敏感凭证（`.ssh` / `.env`）与局域网 P2P 配对码直传（`move send` / `move receive`）
 
 ## License
 
-[MIT](LICENSE)
+本项目基于 [MIT License](LICENSE) 开源。

@@ -112,6 +112,58 @@ impl Provider for PnpmGlobalProvider {
     }
 }
 
+pub struct YarnGlobalProvider;
+
+impl Provider for YarnGlobalProvider {
+    fn id(&self) -> &'static str {
+        "yarn-global"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Yarn 全局包"
+    }
+
+    fn category(&self) -> ItemCategory {
+        ItemCategory::NodePackage
+    }
+
+    fn is_available(&self) -> bool {
+        which::which("yarn").is_ok()
+    }
+
+    fn scan(&self) -> Result<ScanOutput> {
+        let mut out = ScanOutput::default();
+        let res = run_capture("yarn", &["global", "list", "--depth=0"])?;
+        if !res.success {
+            return Ok(out);
+        }
+        // Lines look like: info "typescript@5.7.2" has binaries:
+        for line in res.stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("info \"") {
+                if let Some((quoted, _)) = rest.split_once('"') {
+                    if let Some((pkg, ver)) = quoted.rsplit_once('@') {
+                        if !pkg.is_empty() && !ver.is_empty() {
+                            out.items.push(PackageItem {
+                                name: pkg.to_string(),
+                                canonical_id: None,
+                                provider: self.id().into(),
+                                category: self.category(),
+                                version: Some(ver.to_string()),
+                                meta: BTreeMap::new(),
+                                target_overrides: BTreeMap::new(),
+                                selected: true,
+                                note: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 pub struct BunGlobalProvider;
 
 impl Provider for BunGlobalProvider {
