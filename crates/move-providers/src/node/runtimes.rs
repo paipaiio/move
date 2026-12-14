@@ -70,17 +70,37 @@ impl Provider for NodeRuntimeProvider {
             }
         }
 
-        // 4. Fallback to active `node -v` if no version manager detected
-        if seen.is_empty() && which::which("node").is_ok() {
-            if let Ok(res) = run_capture("node", &["-v"]) {
-                if let Some(ver) = extract_semver_token(&res.stdout) {
-                    out.items.push(make_runtime_item("fnm", &ver));
+        // 4. Fallback to active `node -v` if no version manager detected. A Node that a
+        //    system package manager owns (Homebrew, apt, winget, scoop) is already captured
+        //    by that provider, so recording it here would install it twice on the new machine.
+        if seen.is_empty() {
+            if let Ok(node_path) = which::which("node") {
+                let resolved = std::fs::canonicalize(&node_path).unwrap_or(node_path);
+                if !is_package_manager_path(&resolved.to_string_lossy()) {
+                    if let Ok(res) = run_capture("node", &["-v"]) {
+                        if let Some(ver) = extract_semver_token(&res.stdout) {
+                            out.items.push(make_runtime_item("fnm", &ver));
+                        }
+                    }
                 }
             }
         }
 
         Ok(out)
     }
+}
+
+/// True when the (symlink-resolved) binary path lives inside a system package manager's tree.
+pub fn is_package_manager_path(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    p.contains("/cellar/")
+        || p.contains("/homebrew/")
+        || p.contains("/linuxbrew/")
+        || p.starts_with("/usr/bin/")
+        || p.starts_with("/bin/")
+        || p.contains("/scoop/")
+        || p.contains("/program files/nodejs/")
+        || p.contains("/winget/")
 }
 
 fn nvm_versions_dir() -> Option<std::path::PathBuf> {
@@ -121,5 +141,24 @@ fn make_runtime_item(provider: &str, ver: &str) -> PackageItem {
         target_overrides: BTreeMap::new(),
         selected: true,
         note: Some(format!("Node.js v{ver} ({provider})")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_package_manager_owned_node() {
+        assert!(is_package_manager_path(
+            "/opt/homebrew/Cellar/node/26.12.0/bin/node"
+        ));
+        assert!(is_package_manager_path("/usr/bin/node"));
+        assert!(is_package_manager_path(r"C:\Program Files\nodejs\node.exe"));
+        assert!(is_package_manager_path(
+            r"C:\Users\me\scoop\apps\nodejs\current\node.exe"
+        ));
+        assert!(!is_package_manager_path("/usr/local/bin/node"));
+        assert!(!is_package_manager_path("/Users/me/.local/node/bin/node"));
     }
 }

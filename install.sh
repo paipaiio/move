@@ -59,15 +59,50 @@ confirm_install() {
     esac
 }
 
+download() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$1" -o "$2"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$2" "$1"
+    else
+        echo "Error: curl or wget is required." >&2
+        exit 1
+    fi
+}
+
+# Refuses to install an archive whose SHA256 does not match the release's SHA256SUMS.txt.
+verify_sha256() {
+    file="$1"; name="$2"; sums="$3"
+    expected="$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1; exit }' "$sums")"
+    if [ -z "$expected" ]; then
+        echo "Error: SHA256SUMS.txt 里没有 ${name} 的记录，已中止安装。" >&2
+        exit 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$file" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+    else
+        echo "Error: 需要 sha256sum 或 shasum 来校验下载文件，已中止安装。" >&2
+        exit 1
+    fi
+    if [ "$(echo "$expected" | tr 'A-F' 'a-f')" != "$(echo "$actual" | tr 'A-F' 'a-f')" ]; then
+        echo "Error: SHA256 校验失败（预期 ${expected}，实际 ${actual}），已中止安装。" >&2
+        exit 1
+    fi
+    echo "✓ SHA256 校验通过"
+}
+
 main() {
     target="$(detect_target)"
     archive="${BIN_NAME}-${target}.tar.gz"
 
     if [ "$VERSION" = "latest" ]; then
-        url="https://github.com/${REPO}/releases/latest/download/${archive}"
+        base_url="https://github.com/${REPO}/releases/latest/download"
     else
-        url="https://github.com/${REPO}/releases/download/${VERSION}/${archive}"
+        base_url="https://github.com/${REPO}/releases/download/${VERSION}"
     fi
+    url="${base_url}/${archive}"
 
     echo "Move 安装计划:"
     echo "  目标平台: ${target}"
@@ -80,16 +115,10 @@ main() {
     tmp_dir="$(mktemp -d)"
     trap 'rm -rf "$tmp_dir"' EXIT
 
+    download "${base_url}/SHA256SUMS.txt" "${tmp_dir}/SHA256SUMS.txt"
     echo "Downloading ${url}..."
-
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" -o "${tmp_dir}/${archive}"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO "${tmp_dir}/${archive}" "$url"
-    else
-        echo "Error: curl or wget is required." >&2
-        exit 1
-    fi
+    download "$url" "${tmp_dir}/${archive}"
+    verify_sha256 "${tmp_dir}/${archive}" "$archive" "${tmp_dir}/SHA256SUMS.txt"
 
     tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir"
     mkdir -p "$INSTALL_DIR"

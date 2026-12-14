@@ -1,5 +1,5 @@
 use crate::planner::{ExecSpec, MigrationPlan, StepAction};
-use crate::runner::{run_shell_command, run_structured};
+use crate::runner::{refresh_path, run_shell_command, run_structured};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,12 @@ where
     let mut summary = ExecutionSummary::default();
     let total = plan.steps.len();
 
+    // Tools installed earlier (e.g. in another terminal) can be counted as installed while
+    // this process's PATH still misses them; pick up the persisted PATH before running.
+    if !opts.dry_run {
+        refresh_path();
+    }
+
     for (idx, step) in plan.steps.iter().enumerate() {
         if opts.resume {
             if let Some(prev) = state.records.get(&step.id) {
@@ -168,6 +174,63 @@ where
             continue;
         }
 
+        // `conda create -y -n NAME` deletes an existing NAME before installing. Ask conda
+        // itself right before running; never rely on the scan having seen the env.
+        if let ExecSpec::Structured { program, args } = exec {
+            if let Some(env) = conda_create_target(program, args) {
+                match conda_env_exists(program, &env) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        summary.already_installed += 1;
+                        on_progress(
+                            idx + 1,
+                            total,
+                            &step.source_name,
+                            StepStatus::Skipped,
+                            Some(&format!("conda 环境 {env} 已存在，未改动")),
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        let err_msg = format!(
+                            "无法确认 conda 环境 {env} 是否已存在，为避免覆盖已跳过：{err}"
+                        );
+                        on_progress(
+                            idx + 1,
+                            total,
+                            &step.source_name,
+                            StepStatus::Running,
+                            Some(&cmd_display),
+                        );
+                        summary.failed += 1;
+                        summary
+                            .failures
+                            .push((step.source_name.clone(), err_msg.clone()));
+                        state.records.insert(
+                            step.id.clone(),
+                            StepRecord {
+                                id: step.id.clone(),
+                                status: StepStatus::Failed,
+                                command: Some(cmd_display),
+                                error: Some(err_msg.clone()),
+                                updated_at: Utc::now(),
+                            },
+                        );
+                        on_progress(
+                            idx + 1,
+                            total,
+                            &step.source_name,
+                            StepStatus::Failed,
+                            Some(&err_msg),
+                        );
+                        state.updated_at = Utc::now();
+                        let _ = state.save(state_path);
+                        continue;
+                    }
+                }
+            }
+        }
+
         on_progress(
             idx + 1,
             total,
@@ -183,6 +246,8 @@ where
 
         match result {
             Ok(res) if res.success => {
+                // Tools just installed (uv, fnm, conda, ...) must be callable by later steps.
+                refresh_path();
                 summary.succeeded += 1;
                 state.records.insert(
                     step.id.clone(),
@@ -274,12 +339,89 @@ where
     Ok(summary)
 }
 
+/// `conda create ... -n NAME` -> `NAME`.
+fn conda_create_target(program: &str, args: &[String]) -> Option<String> {
+    // Accept both separators so a Windows path is recognized on any host.
+    let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let stem = file.split('.').next().unwrap_or(file);
+    if !stem.eq_ignore_ascii_case("conda") || args.first().map(String::as_str) != Some("create") {
+        return None;
+    }
+    args.windows(2)
+        .find(|w| w[0] == "-n" || w[0] == "--name")
+        .map(|w| w[1].clone())
+}
+
+/// Whether `conda info --json` output shows an env called `name`: registered in `envs`,
+/// or a directory of that name already sitting in one of `envs_dirs`.
+pub fn conda_env_listed(info_json: &str, name: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Info {
+        envs: Vec<String>,
+        #[serde(default)]
+        envs_dirs: Vec<String>,
+    }
+    let info: Info = serde_json::from_str(info_json).context("无法解析 conda info 的输出")?;
+    if name.eq_ignore_ascii_case("base") {
+        return Ok(true);
+    }
+    let named = |p: &str| {
+        Path::new(p)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|f| f.eq_ignore_ascii_case(name))
+    };
+    Ok(info.envs.iter().any(|p| named(p))
+        || info
+            .envs_dirs
+            .iter()
+            .any(|d| Path::new(d).join(name).exists()))
+}
+
+fn conda_env_exists(program: &str, name: &str) -> Result<bool> {
+    let args = ["info", "--json"].map(String::from);
+    let res = run_structured(program, &args, false)?;
+    if !res.success {
+        let last = res.stderr.lines().rev().find(|l| !l.trim().is_empty());
+        anyhow::bail!("{}", last.unwrap_or("conda info 执行失败"));
+    }
+    conda_env_listed(&res.stdout, name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::manifest::ItemCategory;
     use crate::planner::PlanStep;
     use crate::platform::TargetOs;
+
+    #[test]
+    fn finds_the_env_a_conda_create_would_overwrite() {
+        let args: Vec<String> = ["create", "-y", "-n", "ml", "-c", "conda-forge", "numpy"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(conda_create_target("conda", &args).as_deref(), Some("ml"));
+        assert_eq!(
+            conda_create_target(r"C:\Miniforge3\Scripts\conda.exe", &args).as_deref(),
+            Some("ml")
+        );
+        assert_eq!(conda_create_target("pip", &args), None);
+
+        let dir = std::env::temp_dir().join(format!("move-conda-envs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("unregistered")).unwrap();
+        let json = serde_json::json!({
+            "envs": ["/opt/miniforge3", "/opt/miniforge3/envs/ml"],
+            "envs_dirs": [dir.to_string_lossy()],
+        })
+        .to_string();
+        assert!(conda_env_listed(&json, "ml").unwrap());
+        assert!(conda_env_listed(&json, "base").unwrap());
+        // Not registered, but its directory exists: conda create would delete it too.
+        assert!(conda_env_listed(&json, "unregistered").unwrap());
+        assert!(!conda_env_listed(&json, "fresh").unwrap());
+        assert!(conda_env_listed("not json", "ml").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn resume_ignores_state_from_different_manifest() {

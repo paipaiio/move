@@ -295,7 +295,7 @@ pacman = "openssl"
 id = "python"
 description = "Python 3 interpreter"
 brew = "python@3.12"
-aliases = ["python", "python3", "python@3.11", "python@3.12", "python@3.13"]
+aliases = ["python", "python3"]
 winget = "Python.Python.3.12"
 scoop = "python"
 apt = "python3"
@@ -362,6 +362,19 @@ brew = "fnm"
 winget = "Schniz.fnm"
 scoop = "fnm"
 cargo = "fnm"
+
+[[package]]
+id = "volta"
+description = "JavaScript tool manager (Node versions)"
+brew = "volta"
+winget = "Volta.Volta"
+
+[[package]]
+id = "miniforge"
+description = "Conda / Mamba distribution from conda-forge (provides `conda`)"
+aliases = ["conda", "mamba", "miniforge3"]
+brew_cask = "miniforge"
+winget = "CondaForge.Miniforge3"
 
 [[package]]
 id = "pnpm"

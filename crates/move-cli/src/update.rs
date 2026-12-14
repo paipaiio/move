@@ -1,6 +1,6 @@
+use crate::style::Paint;
 use anyhow::{bail, Context, Result};
 use move_core::runner::run_capture;
-use owo_colors::OwoColorize;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -101,23 +101,25 @@ pub fn run_self_update(
         let archive_path = tmp_dir.join(&archive_name);
         let sums_path = tmp_dir.join("SHA256SUMS.txt");
 
+        // Fetch the small checksum file first: no point downloading the archive if the
+        // release cannot be verified. Never replace the running binary unverified.
+        download_file(&sums_url, &sums_path)
+            .context("无法下载校验文件 SHA256SUMS.txt，已中止更新（当前版本未改动）")?;
+        let sums_content = std::fs::read_to_string(&sums_path)
+            .context("无法读取校验文件 SHA256SUMS.txt，已中止更新（当前版本未改动）")?;
+        let expected = find_expected_sha256(&sums_content, &archive_name).with_context(|| {
+            format!("校验文件里没有 {archive_name} 的记录，已中止更新（当前版本未改动）")
+        })?;
+
         println!("正在下载 {} ...", archive_url.cyan());
         download_file(&archive_url, &archive_path)?;
 
-        // Best-effort download & verify SHA256SUMS.txt
-        if download_file(&sums_url, &sums_path).is_ok() {
-            if let Ok(sums_content) = std::fs::read_to_string(&sums_path) {
-                if let Some(expected) = find_expected_sha256(&sums_content, &archive_name) {
-                    let actual = compute_file_sha256(&archive_path)?;
-                    if !actual.eq_ignore_ascii_case(&expected) {
-                        bail!(
-                            "SHA256 校验失败！预期 {expected}，实际 {actual}，已中止替换以保护系统安全。"
-                        );
-                    }
-                    println!("  {} SHA256 完整性校验通过", "✓".green());
-                }
-            }
+        let actual = compute_file_sha256(&archive_path)
+            .context("无法计算下载文件的 SHA256，已中止更新（当前版本未改动）")?;
+        if !actual.eq_ignore_ascii_case(&expected) {
+            bail!("SHA256 校验失败！预期 {expected}，实际 {actual}，已中止替换以保护系统安全。");
         }
+        println!("  {} SHA256 完整性校验通过", "✓".green());
 
         let extract_dir = tmp_dir.join("extracted");
         std::fs::create_dir_all(&extract_dir)?;
@@ -243,7 +245,7 @@ fn compute_file_sha256(path: &Path) -> Result<String> {
             }
         }
     }
-    bail!("系统未提供 shasum/sha256sum，跳过或无法校验 SHA256")
+    bail!("系统未提供 shasum/sha256sum，无法校验 SHA256")
 }
 
 fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<()> {

@@ -73,7 +73,18 @@ impl Provider for UvPythonProvider {
 
     fn scan(&self) -> Result<ScanOutput> {
         let mut out = ScanOutput::default();
-        let res = run_capture("uv", &["python", "list", "--only-installed"])?;
+        // Only uv-managed interpreters: Homebrew / conda / OS Pythons are restored by their
+        // own package manager and must not be duplicated as `uv python install` steps.
+        let res = run_capture(
+            "uv",
+            &[
+                "python",
+                "list",
+                "--only-installed",
+                "--python-preference",
+                "only-managed",
+            ],
+        )?;
         if !res.success {
             return Ok(out);
         }

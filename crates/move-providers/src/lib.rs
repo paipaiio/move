@@ -136,6 +136,11 @@ pub fn collect_local_installed_keys(registry: &CanonicalRegistry) -> HashSet<Str
             keys.insert(format!("canonical:{}", cid.to_ascii_lowercase()));
         }
     }
+    // Existing conda envs must be skipped: `conda create -y` on an existing name deletes
+    // and rebuilds it, losing whatever was installed into it since.
+    for env in local_manifest.conda_envs {
+        keys.insert(format!("conda:{}", env.name.to_ascii_lowercase()));
+    }
     keys
 }
 

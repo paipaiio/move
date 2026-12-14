@@ -1079,6 +1079,9 @@ fn draw_items_table(f: &mut Frame, area: Rect, state: &mut TuiState<'_>) {
                 StepAction::NeedsManualReview => {
                     Cell::from("待手动映射 [e]").style(Style::default().fg(Color::Yellow))
                 }
+                StepAction::MissingTool => {
+                    Cell::from("缺少所需工具").style(Style::default().fg(Color::Red))
+                }
             };
 
             Row::new(vec![check_cell, name_cell, src_cell, target_cell])
@@ -1194,6 +1197,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
                 }
                 StepAction::SkipIncompatible => ("自动跳过 (不兼容)".into(), Color::DarkGray),
                 StepAction::NeedsManualReview => ("待手动映射 [按 e]".into(), Color::Yellow),
+                StepAction::MissingTool => ("缺少所需工具".into(), Color::Red),
             };
             out.push(Line::from(vec![
                 Span::styled(

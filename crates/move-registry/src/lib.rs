@@ -192,7 +192,12 @@ impl CanonicalRegistry {
         None
     }
 
+    /// Canonical id for a scanned package name. Version-pinned Python interpreters keep their
+    /// version (`python@3.15`) so that one installed Python never stands in for another.
     pub fn resolve_canonical_id(&self, name: &str) -> Option<String> {
+        if let Some(ver) = versioned_python(name) {
+            return Some(format!("python@{ver}"));
+        }
         self.lookup(name).map(|p| p.id.clone())
     }
 
@@ -346,6 +351,57 @@ pub fn build_exec_spec(provider: &str, pkg: &str) -> ExecSpec {
 
 pub fn build_install_command(provider: &str, pkg: &str) -> String {
     build_exec_spec(provider, pkg).display_command()
+}
+
+/// Extracts `X.Y` from a version-pinned Python interpreter package of any supported manager:
+/// `python@3.15` (Homebrew), `Python.Python.3.15` (WinGet), `python3.15` (APT/DNF).
+pub fn versioned_python(name: &str) -> Option<String> {
+    let n = name.trim().to_ascii_lowercase();
+    let ver = if let Some(v) = n.strip_prefix("python@") {
+        v
+    } else if let Some(v) = n.strip_prefix("python.python.") {
+        v
+    } else {
+        n.strip_prefix("python").filter(|v| v.starts_with("3."))?
+    };
+    let parts: Vec<&str> = ver.split('.').collect();
+    let valid = parts.len() == 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    valid.then(|| ver.to_string())
+}
+
+/// Install route for a specific Python `X.Y` on the target OS. Linux distros rarely ship
+/// arbitrary versions, so Linux goes through `uv python install`.
+fn versioned_python_target(ver: &str, target_os: TargetOs) -> (String, String) {
+    match target_os {
+        TargetOs::Macos => ("brew".into(), format!("python@{ver}")),
+        TargetOs::Windows => ("winget".into(), format!("Python.Python.{ver}")),
+        TargetOs::Linux => ("uv-python".into(), ver.to_string()),
+    }
+}
+
+/// Whether a system package provider can run natively on the target OS / distro.
+fn provider_native_to(provider: &str, target_os: TargetOs, distro: Option<LinuxDistro>) -> bool {
+    let distro = distro.unwrap_or(LinuxDistro::DebianUbuntu);
+    match provider {
+        "brew" | "brew-cask" => target_os == TargetOs::Macos,
+        "winget" | "scoop" => target_os == TargetOs::Windows,
+        "apt" => {
+            target_os == TargetOs::Linux
+                && matches!(distro, LinuxDistro::DebianUbuntu | LinuxDistro::Unknown)
+        }
+        "dnf" => target_os == TargetOs::Linux && distro == LinuxDistro::FedoraRhel,
+        "pacman" => target_os == TargetOs::Linux && distro == LinuxDistro::Arch,
+        _ => false,
+    }
+}
+
+/// `name@1.2` style version-pinned formula (not an npm scope like `@openai/codex`).
+fn pinned_version(name: &str) -> Option<&str> {
+    let (base, ver) = name.split_once('@')?;
+    (!base.is_empty() && ver.starts_with(|c: char| c.is_ascii_digit())).then_some(ver)
 }
 
 pub fn suggested_providers_for_os(target_os: TargetOs) -> &'static [&'static str] {
@@ -540,11 +596,57 @@ impl PackageTranslator for CanonicalRegistry {
             .and_then(|id| self.lookup(id))
             .or_else(|| self.lookup(&item.name));
 
+        // 3a. Same OS and the source package manager works here: reinstall exactly what was
+        //     there (keeps pinned versions such as `python@3.15` / `postgresql@15`), unless the
+        //     user asked for the modern toolchain and a uv route exists.
+        let modern_upgrade = prefer_modern && canonical.is_some_and(|p| p.uv.is_some());
+        if source_os == target_os
+            && !modern_upgrade
+            && provider_native_to(&item.provider, target_os, linux_distro)
+        {
+            if let Some(exec) = same_os_exec_spec(&item.provider, &item.name) {
+                return PlanStep {
+                    id: step_id,
+                    stage: item.category.dag_stage(),
+                    category: item.category,
+                    source_name: item.name.clone(),
+                    source_provider: item.provider.clone(),
+                    canonical_id: self.resolve_canonical_id(&item.name),
+                    target_provider: Some(item.provider.clone()),
+                    target_package: Some(item.name.clone()),
+                    exec: Some(exec),
+                    action: StepAction::Install,
+                    reason: format!("同系统原样还原 ({})", item.provider),
+                };
+            }
+        }
+
+        // 3b. Version-pinned Python interpreter: keep the exact X.Y across systems.
+        if let Some(ver) = versioned_python(&item.name) {
+            let (t_prov, t_pkg) = versioned_python_target(&ver, target_os);
+            return PlanStep {
+                id: step_id,
+                stage: item.category.dag_stage(),
+                category: item.category,
+                source_name: item.name.clone(),
+                source_provider: item.provider.clone(),
+                canonical_id: Some(format!("python@{ver}")),
+                target_provider: Some(t_prov.clone()),
+                exec: Some(build_exec_spec(&t_prov, &t_pkg)),
+                target_package: Some(t_pkg.clone()),
+                action: StepAction::Install,
+                reason: format!(
+                    "跨平台映射: {} ({}) -> {} ({}), 保持 Python {ver}",
+                    item.name, item.provider, t_pkg, t_prov
+                ),
+            };
+        }
+
         if let Some(pkg) = canonical {
             if let Some((t_prov, t_pkg, exec)) =
                 self.resolve_for_target(pkg, target_os, linux_distro, prefer_modern)
             {
-                let cross_note = if source_os != target_os {
+                let mut cross_note = if source_os != target_os {
                     format!(
                         "跨平台映射: {} ({}) -> {} ({})",
                         item.name, item.provider, t_pkg, t_prov
@@ -552,6 +654,11 @@ impl PackageTranslator for CanonicalRegistry {
                 } else {
                     format!("规范映射安装 ({t_prov})")
                 };
+                if let Some(ver) = pinned_version(&item.name) {
+                    if !t_pkg.contains(ver) {
+                        cross_note.push_str(&format!("；原为 {ver} 版，将装默认版本"));
+                    }
+                }
                 return PlanStep {
                     id: step_id,
                     stage: item.category.dag_stage(),
@@ -568,26 +675,7 @@ impl PackageTranslator for CanonicalRegistry {
             }
         }
 
-        // 4. Same-OS fallback for unmapped system packages
-        if source_os == target_os {
-            if let Some(exec) = same_os_exec_spec(&item.provider, &item.name) {
-                return PlanStep {
-                    id: step_id,
-                    stage: item.category.dag_stage(),
-                    category: item.category,
-                    source_name: item.name.clone(),
-                    source_provider: item.provider.clone(),
-                    canonical_id: item.canonical_id.clone(),
-                    target_provider: Some(item.provider.clone()),
-                    target_package: Some(item.name.clone()),
-                    exec: Some(exec),
-                    action: StepAction::Install,
-                    reason: format!("同系统原样还原 ({})", item.provider),
-                };
-            }
-        }
-
-        // 5. Cross-OS unmapped package -> needs manual review
+        // 4. Unmapped package -> needs manual review
         PlanStep {
             id: step_id,
             stage: item.category.dag_stage(),
@@ -603,6 +691,29 @@ impl PackageTranslator for CanonicalRegistry {
                 "跨系统 ({source_os} -> {target_os}) 未命中映射库（可在 TUI 按 e 指定映射，或运行 `move resolve`）"
             ),
         }
+    }
+
+    fn bootstrap_tool(
+        &self,
+        tool_id: &str,
+        target_os: TargetOs,
+        linux_distro: Option<LinuxDistro>,
+    ) -> Option<PlanStep> {
+        let pkg = self.lookup(tool_id)?;
+        let (t_prov, t_pkg, exec) = self.resolve_for_target(pkg, target_os, linux_distro, false)?;
+        Some(PlanStep {
+            id: format!("bootstrap:{}", pkg.id),
+            stage: 0,
+            category: move_core::manifest::ItemCategory::SystemPackage,
+            source_name: pkg.id.clone(),
+            source_provider: "bootstrap".into(),
+            canonical_id: Some(pkg.id.clone()),
+            target_provider: Some(t_prov.clone()),
+            target_package: Some(t_pkg),
+            exec: Some(exec),
+            action: StepAction::Install,
+            reason: format!("新机缺少 {}，后续步骤要用，先装 ({t_prov})", pkg.id),
+        })
     }
 }
 

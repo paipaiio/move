@@ -51,7 +51,7 @@
 curl -fsSL https://raw.githubusercontent.com/paipaiio/move/main/install.sh | sh
 ```
 
-> 安装前会先打印安装计划并要求 `[y/N]` 确认；支持 `MOVE_INSTALL_DIR` 自定义目录、`MOVE_VERSION=v0.1.2` 指定版本、`MOVE_YES=1` 跳过确认。
+> 安装前会先打印安装计划并要求 `[y/N]` 确认；支持 `MOVE_INSTALL_DIR` 自定义目录、`MOVE_VERSION=v0.1.3` 指定版本、`MOVE_YES=1` 跳过确认；下载后会按 Release 中的 `SHA256SUMS.txt` 校验，不一致即中止安装。
 
 ### Windows (PowerShell)
 
@@ -123,7 +123,7 @@ provider = "pip-top"
 category = "python-package"
 version = "3.0.1"
 selected = true
-note = "依赖图顶层包（已自动过滤 58 个传递/基础依赖）"
+note = "依赖图顶层包（已自动过滤 58 个依赖、基础包或由 conda 等其他工具管理的包）"
 ```
 
 ### 第二步：把清单带到新电脑，预览并处理跨系统差异
@@ -143,7 +143,10 @@ move resolve move-manifest.toml
 # 先演练查看所有将执行的命令，不改动系统（留空自动读取 ~/.move/move-manifest.toml，也可传入文件或文件夹）
 move restore --dry-run
 
-# 正式重建：自动跳过本机已安装软件，安装前会打印摘要并要求 [y/N] 确认（加 -y 跳过确认，-v 看实时日志）
+# 正式重建：先做本机体检；自动跳过已安装软件和已存在的 conda 环境（执行前会再向 conda 确认一次，绝不覆盖已有环境）；
+# 后续步骤要用的 fnm / uv / conda / VS Code 等工具若新机没有，会排在最前面先装好；
+# 缺少 Homebrew / Scoop 这类包管理器时，相关项目会标出「缺少工具」并给出安装办法，不会硬跑失败；
+# 清单里的自定义命令会在确认前完整列出（输出被重定向或在 CI 里时只列条目名，避免把命令里的令牌写进日志）。安装前打印摘要并要求 [y/N] 确认（加 -y 跳过确认，-v 看实时日志）
 move restore
 move restore D:\backup -v               # 传入文件夹自动识别其中的 move-manifest.toml
 
@@ -198,13 +201,15 @@ move restore --resume
 ## 核心技术亮点
 
 1. **Python 依赖图去噪（告别 `pip freeze` 垃圾树）**
-   直接读取本地 `site-packages/*.dist-info/METADATA`（完整兼容 RFC 822 多行头与 PEP 503 名称归一化），在内存中构建依赖有向图，**仅保留入度为 0 的顶层手动安装包**，并自动过滤 `extra == ...` 可选依赖以及跨系统必炸的平台绑定包（`pywin32`、`pyobjc-*`、`dbus-python`、`uvloop` 等）。
+   直接读取本地 `site-packages/*.dist-info/METADATA`（完整兼容 RFC 822 多行头与 PEP 503 名称归一化），在内存中构建依赖有向图，**仅保留入度为 0 的顶层手动安装包**，并自动过滤 `extra == ...` 可选依赖、跨系统必炸的平台绑定包（`pywin32`、`pyobjc-*`、`dbus-python`、`uvloop` 等），以及由 conda、系统包管理器装进来的包（按 `INSTALLER` 标记识别，它们随 conda 环境或系统包一起还原）。Python 运行时只记录 uv 自己管理的版本，Homebrew / conda 自带的 Python 不会重复安装。
 2. **Homebrew 毫秒级离线扫描**
    不依赖慢速且联网的 Ruby `brew leaves` API 刷新，直接扫描 `Cellar/*/INSTALL_RECEIPT.json` 提取 `installed_on_request == true` 的显式顶层 Formula 及版本号，断网也能毫秒级完成。
 3. **Go 二进制反查安装路径**
    扫描 `$GOPATH/bin` 下的已编译工具并调用 `go version -m` 提取真实模块路径，还原时直接生成精准的 `go install <module>@latest`。
 4. **三层跨平台包名翻译**
-   优先读取用户显式覆盖（`target_overrides`）与个人映射库（`~/.config/move/registry.toml`）→ 内置规范映射库（`registry/packages.toml`）→ 跨平台语言原语降级（`uv tool` / `npm -g` / `cargo`）→ 本机包管理器实时搜索候选（`move resolve`）。
+   优先读取用户显式覆盖（`target_overrides`）与个人映射库（`~/.config/move/registry.toml`）→ 同系统直接按原包名还原（`python@3.15`、`postgresql@15` 等固定版本原样保留）→ 内置规范映射库（`registry/packages.toml`）→ 跨平台语言原语降级（`uv tool` / `npm -g` / `cargo`）→ 本机包管理器实时搜索候选（`move resolve`）。指定版本的 Python 跨系统也保持版本：macOS `python@3.15` → Windows `Python.Python.3.15` → Linux `uv python install 3.15`。
+5. **缺什么先装什么**
+   计划生成时检查每一步要用的工具（`fnm`、`uv`、`conda`、`npm`、`code` 等）：新机没有、清单里也没装它的，就从映射库找到安装方式排到最前面（Stage 0）先装；实在装不了的，标为「缺少工具」并写明原因和解决办法。恢复过程中每装好一个工具都会刷新 `PATH`，后面的步骤立刻能用，Windows 上不必重开终端。
 
 ---
 
@@ -227,11 +232,11 @@ move restore --resume
 | `move doctor` | 检测本机 OS/架构、默认 `~/.move/` 路径、前置编译链与可用 Provider |
 | `move scan [-o FILE\|DIR] [--tui] [--only a,b] [--workspace DIR]` | 并行扫描最小顶层清单（默认保存到 `~/.move/move-manifest.toml`，支持传目录） |
 | `move review [MANIFEST\|DIR]` | 用三栏 TUI 打开已有清单（默认 `~/.move/move-manifest.toml`） |
-| `move plan [MANIFEST\|DIR] [--target-os OS] [--linux-distro D] [--modern]` | 预览目标系统的 Preflight 体检与分层安装命令 |
+| `move plan [MANIFEST\|DIR] [--target-os OS] [--linux-distro D] [--modern]` | 预览目标系统的 Preflight 体检、需要先装的工具与分层安装命令 |
 | `move resolve [MANIFEST\|DIR] [--target-os OS]` | 交互式逐个处理「待手动映射」项（同系统自动搜索候选） |
-| `move restore [MANIFEST\|DIR] [-y] [-v] [--dry-run] [--resume] [--modern]` | 幂等跳过已安装包 + `[y/N]` 确认 + DAG 重建 + 断点续传 |
+| `move restore [MANIFEST\|DIR] [-y] [-v] [--dry-run] [--resume] [--modern]` | 本机体检 + 幂等跳过已安装包 + 先装缺少的工具 + 列出自定义命令后 `[y/N]` 确认 + DAG 重建 + 断点续传 |
 | `move map <PKG> [--set provider:pkg]` | 查询或写入跨平台包名映射 |
-| `move update [--check] [--version TAG] [-y]` | 检查并原地自更新到最新 Release（含 SHA256 校验与 Windows `.exe` 热替换） |
+| `move update [--check] [--version TAG] [-y]` | 检查并原地自更新到最新 Release（必须通过 SHA256 校验才会替换，含 Windows `.exe` 热替换） |
 
 ---
 
@@ -255,6 +260,13 @@ Windows 的 CMD 和 PowerShell 内置了 `move` 命令。使用 `install.ps1` �
 <summary><b>3. 新机恢复到一半断网或某个包安装失败怎么办？</b></summary>
 
 Move 在恢复过程中遇到单个包失败不会中断其他步骤，并会把每一步的执行结果持久化到 `.move-state.json`。修好网络或代理后，直接运行 `move restore move-manifest.toml --resume` 即可只重跑失败与未执行项。
+
+</details>
+
+<details>
+<summary><b>4. 别人发给我的清单可以直接用吗？</b></summary>
+
+可以先用 `move plan <清单>` 查看全部将执行的命令。清单里的自定义命令（`custom` 映射）会原样在本机执行，所以在终端里运行 `move restore` 时，确认前一定会把它们完整列出来（输出被重定向或在 CI 里运行时只列条目名，以免命令里的令牌进日志）；来源不明的清单，请先确认这些命令再输入 `y`。
 
 </details>
 
@@ -284,9 +296,8 @@ cargo = "ripgrep"
 ## 路线图
 
 - **v0.1（已发布）**：零依赖跨平台单文件 CLI + 三栏自适应 TUI + Python 依赖图去噪 + 跨 OS 映射引擎 + DAG 断点续传 + 全平台 GitHub Actions 自动发布
+- **v0.1.1 – v0.1.3（已发布）**：并行扫描、`restore` 幂等跳过已安装包、`-v` 实时日志、TUI `/` 搜索与弹窗内搜索本地候选包、Linux 发行版预览切换、`move update` 自更新；恢复前体检、自动先装缺少的工具、固定版本 Python 跨系统保版本、conda 包去噪、自定义命令执行前完整列出、安装与更新强制 SHA256 校验
 - **v0.2（规划中）**：
-  - 并行扫描提速 + `restore` 幂等跳过已安装包 + 子进程实时进度流
-  - TUI 内置 `/` 关键字搜索 + 弹窗内直接搜索本地候选包 + Linux 发行版预览切换
   - Dotfiles、国内镜像源（`pip`/`npm`/`cargo`/`go`）与 AI 工具配置（MCP / Skills / Ollama）扫描迁移
   - `age` 端到端加密敏感凭证（`.ssh` / `.env`）与局域网 P2P 配对码直传（`move send` / `move receive`）
 

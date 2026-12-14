@@ -1,7 +1,7 @@
 use crate::manifest::{ItemCategory, MoveManifest, PackageItem};
 use crate::platform::{run_preflight, LinuxDistro, PreflightCheck, TargetOs};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -10,6 +10,8 @@ pub enum StepAction {
     AlreadyInstalled,
     SkipIncompatible,
     NeedsManualReview,
+    /// The tool this step runs is missing on the target and Move cannot install it first.
+    MissingTool,
 }
 
 /// Structured command specification to avoid shell escaping bugs (e.g. PowerShell `@` splatting).
@@ -71,6 +73,69 @@ impl PlanStep {
     pub fn command_preview(&self) -> Option<String> {
         self.exec.as_ref().map(ExecSpec::display_command)
     }
+
+    /// The program that must exist on the target for this step to run (`sudo apt-get` -> `apt-get`).
+    /// Raw shell commands are opaque and return `None`.
+    pub fn required_program(&self) -> Option<&str> {
+        match self.exec.as_ref()? {
+            ExecSpec::Structured { program, args } if program == "sudo" => {
+                args.first().map(String::as_str)
+            }
+            ExecSpec::Structured { program, .. } => Some(program.as_str()),
+            ExecSpec::Shell { .. } => None,
+        }
+    }
+}
+
+/// Canonical registry id of the tool that provides `program`, for tools Move can install itself.
+pub fn tool_for_program(program: &str) -> Option<&'static str> {
+    Some(match program {
+        "fnm" => "fnm",
+        "volta" => "volta",
+        "uv" => "uv",
+        "pipx" => "pipx",
+        "pyenv" => "pyenv",
+        "mise" => "mise",
+        "cargo" => "rustup",
+        "go" => "go",
+        "npm" => "nodejs",
+        "pnpm" => "pnpm",
+        "yarn" => "yarn",
+        "bun" => "bun",
+        "conda" => "miniforge",
+        "python" | "python3" => "python",
+        "code" => "vscode",
+        "cursor" => "cursor",
+        _ => return None,
+    })
+}
+
+/// The package manager a fresh install of the target OS ships with.
+fn default_manager(target_os: TargetOs, linux_distro: Option<LinuxDistro>) -> &'static str {
+    match target_os {
+        TargetOs::Macos => "brew",
+        TargetOs::Windows => "winget",
+        TargetOs::Linux => match linux_distro.unwrap_or(LinuxDistro::DebianUbuntu) {
+            LinuxDistro::FedoraRhel => "dnf",
+            LinuxDistro::Arch => "pacman",
+            LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => "apt-get",
+        },
+    }
+}
+
+/// Package managers Move cannot bootstrap, with the full message telling the user what to do.
+pub fn root_manager(program: &str) -> Option<&'static str> {
+    Some(match program {
+        "brew" => {
+            r#"缺少 Homebrew，请先安装：/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#
+        }
+        "winget" => "缺少 WinGet，请先从 Microsoft Store 安装「应用安装程序」(App Installer)",
+        "scoop" => "缺少 Scoop，请先在 PowerShell 中运行 irm get.scoop.sh | iex",
+        "apt-get" => "本机没有 APT（不是 Debian / Ubuntu），请在 TUI 里改用本系统的包管理器",
+        "dnf" => "本机没有 DNF（不是 Fedora / RHEL），请在 TUI 里改用本系统的包管理器",
+        "pacman" => "本机没有 Pacman（不是 Arch），请在 TUI 里改用本系统的包管理器",
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,7 +167,14 @@ impl MigrationPlan {
                     hit = true;
                 }
             }
-            if let Some(cid) = &step.canonical_id {
+            // A version-pinned package (`node@20`) whose canonical id is version-less (`nodejs`)
+            // must not count as installed just because some other version is present.
+            let pinned_but_generic = is_version_pinned(&step.source_name)
+                && step
+                    .canonical_id
+                    .as_deref()
+                    .is_some_and(|c| !c.contains('@'));
+            if let Some(cid) = step.canonical_id.as_ref().filter(|_| !pinned_but_generic) {
                 let kc = format!("canonical:{}", cid.to_ascii_lowercase());
                 if installed_keys.contains(&kc) {
                     hit = true;
@@ -127,6 +199,152 @@ pub trait PackageTranslator {
         linux_distro: Option<LinuxDistro>,
         prefer_modern: bool,
     ) -> PlanStep;
+
+    /// An install step that puts the tool with canonical id `tool_id` on the target,
+    /// used when later steps need it and nothing in the plan provides it.
+    fn bootstrap_tool(
+        &self,
+        _tool_id: &str,
+        _target_os: TargetOs,
+        _linux_distro: Option<LinuxDistro>,
+    ) -> Option<PlanStep> {
+        None
+    }
+}
+
+/// `name@1.2` style version-pinned package name (not an npm scope like `@openai/codex`).
+pub fn is_version_pinned(name: &str) -> bool {
+    name.split_once('@').is_some_and(|(base, ver)| {
+        !base.is_empty() && ver.starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
+/// Makes sure every tool the plan runs exists on the target before it is used:
+/// installs missing tools first (stage 0) and marks steps whose tool cannot be had
+/// as `MissingTool` with the reason. `on_path` answers whether a program exists on the
+/// target; with `assume_root_managers` the target is a fresh machine that has only its
+/// OS's default package manager (Homebrew counts as the macOS default).
+pub fn ensure_tools<T: PackageTranslator>(
+    steps: &mut Vec<PlanStep>,
+    translator: &T,
+    target_os: TargetOs,
+    linux_distro: Option<LinuxDistro>,
+    on_path: &dyn Fn(&str) -> bool,
+    assume_root_managers: bool,
+) {
+    let mut resolver = ToolResolver {
+        translator,
+        target_os,
+        linux_distro,
+        on_path,
+        assume_root_managers,
+        // tool id -> program the providing step itself needs (None: nothing / already checked)
+        provided: steps
+            .iter()
+            .filter(|s| matches!(s.action, StepAction::Install | StepAction::AlreadyInstalled))
+            .filter_map(|s| {
+                let c = s.canonical_id.as_deref()?;
+                let tool = c.split('@').next().unwrap_or(c).to_ascii_lowercase();
+                let needs = (s.action == StepAction::Install)
+                    .then(|| s.required_program().map(str::to_string))
+                    .flatten();
+                Some((tool, needs))
+            })
+            .collect(),
+        failed: HashMap::new(),
+        bootstrap: Vec::new(),
+    };
+
+    for step in steps.iter_mut() {
+        if step.action != StepAction::Install {
+            continue;
+        }
+        let Some(program) = step.required_program().map(str::to_string) else {
+            continue;
+        };
+        if let Err(cause) = resolver.ensure(&program, 0) {
+            step.action = StepAction::MissingTool;
+            step.reason = format!("需要 {program}：{cause}");
+        }
+    }
+
+    let mut bootstrap = std::mem::take(&mut resolver.bootstrap);
+    bootstrap.append(steps);
+    *steps = bootstrap;
+}
+
+struct ToolResolver<'a, T: PackageTranslator> {
+    translator: &'a T,
+    target_os: TargetOs,
+    linux_distro: Option<LinuxDistro>,
+    on_path: &'a dyn Fn(&str) -> bool,
+    assume_root_managers: bool,
+    provided: HashMap<String, Option<String>>,
+    failed: HashMap<String, String>,
+    bootstrap: Vec<PlanStep>,
+}
+
+impl<T: PackageTranslator> ToolResolver<'_, T> {
+    /// `Err` carries the root cause (the first thing that cannot be had), not a chain.
+    fn ensure(&mut self, program: &str, depth: u8) -> Result<(), String> {
+        if (self.on_path)(program) {
+            return Ok(());
+        }
+        if let Some(cause) = root_manager(program) {
+            let native = default_manager(self.target_os, self.linux_distro);
+            return if self.assume_root_managers && program == native {
+                Ok(())
+            } else {
+                Err(cause.to_string())
+            };
+        }
+        let Some(tool) = tool_for_program(program) else {
+            return Ok(());
+        };
+        if let Some(err) = self.failed.get(tool) {
+            return Err(err.clone());
+        }
+        if depth >= 4 {
+            return Err(format!("{program} 依赖链过长，请先手动安装"));
+        }
+
+        // A step of the user's own manifest installs it; fine if that step itself can run.
+        let mut cause = None;
+        if let Some(needs) = self.provided.get(tool).cloned() {
+            match needs.map_or(Ok(()), |dep| self.ensure(&dep, depth + 1)) {
+                Ok(()) => return Ok(()),
+                Err(e) => cause = Some(e),
+            }
+        }
+
+        // Otherwise (or if that step is blocked) install it up front through the registry.
+        let result = match self
+            .translator
+            .bootstrap_tool(tool, self.target_os, self.linux_distro)
+        {
+            None => Err(cause.unwrap_or_else(|| {
+                format!(
+                    "映射库暂无 {program} 的 {} 安装方式，请先手动安装",
+                    self.target_os
+                )
+            })),
+            Some(step) => {
+                let dep = step.required_program().map(str::to_string);
+                match dep.map_or(Ok(()), |d| self.ensure(&d, depth + 1)) {
+                    Ok(()) => {
+                        self.provided.insert(tool.to_string(), None);
+                        self.bootstrap.push(step);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        if let Err(e) = &result {
+            self.failed.insert(tool.to_string(), e.clone());
+        }
+        result
+    }
 }
 
 pub fn build_plan<T: PackageTranslator>(
@@ -135,6 +353,32 @@ pub fn build_plan<T: PackageTranslator>(
     linux_distro: Option<LinuxDistro>,
     prefer_modern: bool,
     translator: &T,
+) -> MigrationPlan {
+    // Planning for this machine checks the real PATH; for another OS the target is
+    // assumed to be a fresh machine that already has its native package manager.
+    let is_local = target_os == TargetOs::current();
+    let on_path = move |prog: &str| is_local && which::which(prog).is_ok();
+    build_plan_with(
+        manifest,
+        target_os,
+        linux_distro,
+        prefer_modern,
+        translator,
+        &on_path,
+        !is_local,
+    )
+}
+
+/// `build_plan` with the target machine's tool lookup injected (used by tests to model
+/// a fresh machine independent of the host running them).
+pub fn build_plan_with<T: PackageTranslator>(
+    manifest: &MoveManifest,
+    target_os: TargetOs,
+    linux_distro: Option<LinuxDistro>,
+    prefer_modern: bool,
+    translator: &T,
+    on_path: &dyn Fn(&str) -> bool,
+    assume_root_managers: bool,
 ) -> MigrationPlan {
     let preflight = run_preflight(target_os);
     let mut steps = Vec::new();
@@ -192,6 +436,15 @@ pub fn build_plan<T: PackageTranslator>(
             .then_with(|| a.target_provider.cmp(&b.target_provider))
             .then_with(|| a.source_name.cmp(&b.source_name))
     });
+
+    ensure_tools(
+        &mut steps,
+        translator,
+        target_os,
+        linux_distro,
+        on_path,
+        assume_root_managers,
+    );
 
     MigrationPlan {
         source_os: manifest.source.os,

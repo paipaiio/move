@@ -16,6 +16,8 @@ pub struct DistMetadata {
     pub norm_name: String,
     pub version: String,
     pub requires: Vec<String>,
+    /// Contents of the dist-info `INSTALLER` file (e.g. `pip`, `uv`, `conda`), lowercased.
+    pub installer: Option<String>,
 }
 
 const BOOTSTRAP_PACKAGES: &[&str] = &[
@@ -80,7 +82,7 @@ impl Provider for PipTopLevelProvider {
                 target_overrides: BTreeMap::new(),
                 selected: true,
                 note: Some(format!(
-                    "依赖图顶层包（已自动过滤 {filtered_count} 个传递/基础依赖）"
+                    "依赖图顶层包（已自动过滤 {filtered_count} 个依赖、基础包或由 conda 等其他工具管理的包）"
                 )),
             });
         }
@@ -163,7 +165,11 @@ pub fn scan_site_packages_dir(dir: &Path) -> Vec<DistMetadata> {
         }
         let meta_path = path.join("METADATA");
         if let Ok(content) = std::fs::read_to_string(&meta_path) {
-            if let Some(meta) = parse_metadata(&content) {
+            if let Some(mut meta) = parse_metadata(&content) {
+                meta.installer = std::fs::read_to_string(path.join("INSTALLER"))
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
                 results.push(meta);
             }
         }
@@ -228,6 +234,7 @@ pub fn parse_metadata(content: &str) -> Option<DistMetadata> {
         norm_name,
         version,
         requires,
+        installer: None,
     })
 }
 
@@ -257,7 +264,22 @@ fn parse_requires_dist(spec: &str) -> Option<String> {
     }
 }
 
-/// Computes in-degree == 0 top-level packages (excluding bootstrap noise).
+/// Installers whose packages the user put there with a pip-compatible command.
+/// Anything else (`conda`, `debian`, `rpm`, ...) is owned by another package manager:
+/// it comes back with that manager (e.g. conda env rebuild), never through `pip install`.
+const PIP_INSTALLERS: &[&str] = &["pip", "uv", "poetry", "pdm"];
+
+/// True when the dist was installed by pip (or an equivalent front-end), or carries no marker.
+pub fn is_pip_installed(meta: &DistMetadata) -> bool {
+    match meta.installer.as_deref() {
+        None => true,
+        Some(installer) => PIP_INSTALLERS.contains(&installer),
+    }
+}
+
+/// Computes in-degree == 0 top-level packages (excluding bootstrap noise and packages
+/// owned by another package manager such as conda). The dependency graph still counts
+/// every dist, so dependencies of conda-owned packages never surface as top-level.
 pub fn compute_top_level(all_dists: &HashMap<String, DistMetadata>) -> Vec<DistMetadata> {
     let mut required_by_others: HashSet<String> = HashSet::new();
     for (pkg_norm, meta) in all_dists {
@@ -273,6 +295,7 @@ pub fn compute_top_level(all_dists: &HashMap<String, DistMetadata>) -> Vec<DistM
         .filter(|meta| {
             !BOOTSTRAP_PACKAGES.contains(&meta.norm_name.as_str())
                 && !required_by_others.contains(&meta.norm_name)
+                && is_pip_installed(meta)
         })
         .cloned()
         .collect();
@@ -310,6 +333,51 @@ mod tests {
         // pip is bootstrap noise -> filtered out
         // pytest was only an optional extra of requests -> stays as top-level!
         assert_eq!(names, vec!["pytest", "requests"]);
+    }
+
+    #[test]
+    fn skips_packages_owned_by_conda_or_system_package_managers() {
+        let dir = std::env::temp_dir().join(format!("move-pip-installer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |name: &str, version: &str, installer: Option<&str>, requires: &[&str]| {
+            let d = dir.join(format!("{name}-{version}.dist-info"));
+            std::fs::create_dir_all(&d).unwrap();
+            let mut meta = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n");
+            for r in requires {
+                meta.push_str(&format!("Requires-Dist: {r}\n"));
+            }
+            std::fs::write(d.join("METADATA"), meta).unwrap();
+            if let Some(i) = installer {
+                std::fs::write(d.join("INSTALLER"), format!("{i}\n")).unwrap();
+            }
+        };
+        // conda base internals
+        write("libmambapy", "2.9.0", Some("conda"), &[]);
+        write(
+            "conda-libmamba-solver",
+            "26.10.0",
+            Some("conda"),
+            &["libmambapy"],
+        );
+        write("PySocks", "1.7.1", Some("conda"), &[]);
+        // distro-managed
+        write("python-apt", "2.7.7", Some("debian"), &[]);
+        // user-installed
+        write("pandas", "3.1.1", Some("pip"), &["numpy"]);
+        write("numpy", "2.4.0", Some("conda"), &[]);
+        write("httpx", "0.28.1", Some("uv"), &[]);
+        write("legacy-tool", "1.0", None, &[]);
+
+        let mut map = HashMap::new();
+        for d in scan_site_packages_dir(&dir) {
+            map.insert(d.norm_name.clone(), d);
+        }
+        let names: Vec<_> = compute_top_level(&map)
+            .into_iter()
+            .map(|d| d.norm_name)
+            .collect();
+        assert_eq!(names, vec!["httpx", "legacy-tool", "pandas"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

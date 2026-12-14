@@ -1,0 +1,114 @@
+# A typical two-year-old Mac, as scanned by Move <= 0.1.2 (canonical ids included as that
+# version wrote them). Used to check the plan a fresh machine would actually run.
+schema_version = "1.0"
+generated_at = "2026-12-14T00:00:00Z"
+
+[source]
+os = "macos"
+arch = "aarch64"
+
+[[items]]
+name = "git"
+canonical_id = "git"
+provider = "brew"
+category = "system-package"
+version = "2.56.0"
+selected = true
+
+[[items]]
+name = "ripgrep"
+canonical_id = "ripgrep"
+provider = "brew"
+category = "system-package"
+version = "15.1.0"
+selected = true
+
+[[items]]
+name = "python@3.15"
+canonical_id = "python"
+provider = "brew"
+category = "system-package"
+version = "3.15.0"
+selected = true
+
+[[items]]
+name = "node"
+canonical_id = "nodejs"
+provider = "brew"
+category = "system-package"
+version = "26.12.0"
+selected = true
+
+[[items]]
+name = "uv"
+canonical_id = "uv"
+provider = "brew"
+category = "system-package"
+version = "0.13.5"
+selected = true
+
+[[items]]
+name = "iperf3"
+canonical_id = "iperf3"
+provider = "brew"
+category = "system-package"
+version = "3.22.1"
+selected = true
+
+[[items]]
+name = "zsh-autosuggestions"
+provider = "brew"
+category = "system-package"
+version = "0.7.1"
+selected = true
+
+[[items]]
+name = "3.11.13"
+provider = "uv-python"
+category = "runtime"
+version = "3.11.13"
+selected = true
+
+[[items]]
+name = "22.11.0"
+provider = "fnm"
+category = "runtime"
+version = "22.11.0"
+selected = true
+
+[[items]]
+name = "pandas"
+provider = "pip-top"
+category = "python-package"
+version = "3.1.1"
+selected = true
+
+[[items]]
+name = "typescript"
+provider = "npm-global"
+category = "node-package"
+version = "5.9.3"
+selected = true
+
+[[items]]
+name = "ms-python.python"
+provider = "vscode"
+category = "ide-extension"
+selected = true
+
+[[items]]
+name = "my-internal-cli"
+provider = "brew"
+category = "system-package"
+selected = true
+
+[items.target_overrides.windows]
+provider = "custom"
+package = "irm https://example.invalid/install.ps1 | iex"
+command = "irm https://example.invalid/install.ps1 | iex"
+
+[[conda_envs]]
+name = "ml"
+channels = ["conda-forge"]
+dependencies = ["python=3.12", "numpy"]
+selected = true

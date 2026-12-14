@@ -16,10 +16,11 @@ switch ($Arch) {
 
 $Archive = "move-$Target.zip"
 if ($Version -eq "latest") {
-    $Url = "https://github.com/$Repo/releases/latest/download/$Archive"
+    $BaseUrl = "https://github.com/$Repo/releases/latest/download"
 } else {
-    $Url = "https://github.com/$Repo/releases/download/$Version/$Archive"
+    $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
 }
+$Url = "$BaseUrl/$Archive"
 
 Write-Host "Move 安装计划:" -ForegroundColor Cyan
 Write-Host "  目标平台: $Target"
@@ -44,8 +45,21 @@ New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
 try {
     $ZipPath = Join-Path $TmpDir $Archive
+    # Refuse to install an archive whose SHA256 does not match the release's SHA256SUMS.txt
+    $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
+    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+    $Expected = $null
+    foreach ($Line in Get-Content -Path $SumsPath) {
+        $Parts = $Line.Trim() -split "\s+", 2
+        if ($Parts.Count -eq 2 -and $Parts[1].TrimStart("*") -eq $Archive) { $Expected = $Parts[0]; break }
+    }
+    if (-not $Expected) { throw "SHA256SUMS.txt 里没有 $Archive 的记录，已中止安装。" }
+
     Write-Host "Downloading $Url..." -ForegroundColor Cyan
     Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+    $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash
+    if ($Actual -ne $Expected) { throw "SHA256 校验失败（预期 $Expected，实际 $Actual），已中止安装。" }
+    Write-Host "✓ SHA256 校验通过" -ForegroundColor Green
 
     Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null

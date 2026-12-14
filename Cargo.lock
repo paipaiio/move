@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "move-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -542,27 +542,25 @@ dependencies = [
  "move-providers",
  "move-registry",
  "move-tui",
- "owo-colors",
  "which",
 ]
 
 [[package]]
 name = "move-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "chrono",
  "dirs",
  "serde",
  "serde_json",
- "thiserror",
  "toml",
  "which",
 ]
 
 [[package]]
 name = "move-providers"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "dirs",
@@ -575,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "move-registry"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "dirs",
@@ -586,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "move-tui"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -615,12 +613,6 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
-
-[[package]]
-name = "owo-colors"
-version = "4.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87951d615e539b79093477ecd12fd25e8870d41a7f842dfb76bbda747f971117"
 
 [[package]]
 name = "parking_lot"

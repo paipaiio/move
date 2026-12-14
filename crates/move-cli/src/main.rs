@@ -1,5 +1,7 @@
+mod style;
 mod update;
 
+use crate::style::{printable, stdout_is_terminal, Paint};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use move_core::executor::{execute_plan, ExecuteOptions, StepStatus};
@@ -8,13 +10,12 @@ use move_core::paths::{
     default_manifest_path, default_move_dir, default_state_path, resolve_input_manifest_path,
     resolve_output_manifest_path,
 };
-use move_core::planner::{build_plan, PackageTranslator, StepAction};
+use move_core::planner::{build_plan, ExecSpec, MigrationPlan, PackageTranslator, StepAction};
 use move_core::platform::{run_preflight, HostInfo, LinuxDistro, TargetOs};
 use move_providers::assets::git_audit::{UnpushedStatus, WorkspaceGitWarning};
 use move_providers::{all_providers, collect_local_installed_keys, scan_machine};
 use move_registry::{search_local_candidates, CanonicalRegistry};
 use move_tui::{run_scan_tui, TuiOutcome};
-use owo_colors::OwoColorize;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -590,26 +591,41 @@ fn cmd_plan(
     println!("清单路径: {}", manifest_path.display().to_string().dimmed());
 
     println!("\n{}", "【目标机 Preflight 体检】".bold());
-    for c in &plan.preflight {
-        let icon = if c.ok {
-            "✓".green().to_string()
-        } else {
-            "!".yellow().to_string()
-        };
-        println!("  {icon} {:<26} {}", c.name, c.detail);
-    }
+    print_preflight(&plan);
 
     let install_cnt = plan.count_by_action(StepAction::Install);
     let exists_cnt = plan.count_by_action(StepAction::AlreadyInstalled);
     let skip_cnt = plan.count_by_action(StepAction::SkipIncompatible);
     let manual_cnt = plan.count_by_action(StepAction::NeedsManualReview);
+    let missing_cnt = plan.count_by_action(StepAction::MissingTool);
     println!(
-        "\n【执行计划统计】 即将安装: {}  |  本机已装: {}  |  不兼容跳过: {}  |  待人工确认: {}",
+        "\n【执行计划统计】 即将安装: {}  |  本机已装: {}  |  不兼容跳过: {}  |  待手动映射: {}  |  缺少工具: {}",
         install_cnt.green().bold(),
         exists_cnt.cyan(),
         skip_cnt.dimmed(),
-        manual_cnt.yellow().bold()
+        warn_count(manual_cnt, false),
+        warn_count(missing_cnt, true)
     );
+    let customs = custom_shell_steps(&plan);
+    if !customs.is_empty() {
+        println!(
+            "{}",
+            format!(
+                "注意: 以下 {} 条自定义命令将原样在新机上执行：",
+                customs.len()
+            )
+            .yellow()
+            .bold()
+        );
+        for (name, cmd) in &customs {
+            println!(
+                "  {} {}  {}",
+                "$".yellow(),
+                printable(cmd).yellow(),
+                format!("({})", printable(name)).dimmed()
+            );
+        }
+    }
 
     if manual_cnt > 0 {
         println!(
@@ -624,10 +640,11 @@ fn cmd_plan(
         );
     }
 
-    let mut current_stage = 0;
+    let mut current_stage = None;
     for step in &plan.steps {
-        if step.stage != current_stage {
-            current_stage = step.stage;
+        if current_stage != Some(step.stage) {
+            current_stage = Some(step.stage);
+            let current_stage = step.stage;
             println!(
                 "\n{}",
                 format!(
@@ -640,7 +657,7 @@ fn cmd_plan(
         }
         match step.action {
             StepAction::Install => {
-                let cmd = step.command_preview().unwrap_or_default();
+                let cmd = printable(&step.command_preview().unwrap_or_default());
                 println!(
                     "  {} {:<22} {}  {}",
                     "[INSTALL]".green(),
@@ -673,6 +690,14 @@ fn cmd_plan(
                     step.reason.yellow()
                 );
             }
+            StepAction::MissingTool => {
+                println!(
+                    "  {} {:<22} {}",
+                    "[NO TOOL]".red(),
+                    step.source_name.red(),
+                    step.reason.red()
+                );
+            }
         }
     }
 
@@ -693,6 +718,8 @@ fn cmd_restore(
 ) -> Result<()> {
     let manifest_path = resolve_input_manifest_path(manifest.as_deref())?;
     let state_path = state.unwrap_or_else(default_state_path);
+    // See tools installed since this terminal opened before deciding what is missing.
+    move_core::runner::refresh_path();
     let loaded = MoveManifest::load_toml(&manifest_path)?;
     let target_os = TargetOs::current();
     let distro = LinuxDistro::detect();
@@ -711,6 +738,7 @@ fn cmd_restore(
     let already_installed = plan.count_by_action(StepAction::AlreadyInstalled);
     let skip_incompat = plan.count_by_action(StepAction::SkipIncompatible);
     let manual_review = plan.count_by_action(StepAction::NeedsManualReview);
+    let missing_tool = plan.count_by_action(StepAction::MissingTool);
 
     println!(
         "\n{} 目标系统: {}{}{}",
@@ -721,25 +749,107 @@ fn cmd_restore(
     );
     println!("  清单路径: {}", manifest_path.display().to_string().cyan());
     println!("  状态文件: {}", state_path.display().to_string().dimmed());
+    println!("\n{}", "【本机环境体检】".bold());
+    print_preflight(&plan);
+
     println!(
-        "  统计: 即将安装 {} 项 | 本机已装跳过 {} 项 | 不兼容跳过 {} 项 | 待手动映射 {} 项",
+        "\n  统计: 即将安装 {} 项 | 本机已装跳过 {} 项 | 不兼容跳过 {} 项 | 待手动映射 {} 项 | 缺少工具 {} 项",
         to_install.green().bold(),
         already_installed.cyan(),
         skip_incompat.dimmed(),
-        manual_review.yellow()
+        warn_count(manual_review, false),
+        warn_count(missing_tool, true)
     );
 
-    if to_install == 0 {
+    if missing_tool > 0 {
+        println!("\n{}", "【缺少工具，本次跳过】".red().bold());
+        let mut seen = std::collections::BTreeSet::new();
+        for step in plan
+            .steps
+            .iter()
+            .filter(|s| s.action == StepAction::MissingTool)
+        {
+            println!("  ✗ {}", step.source_name);
+            seen.insert(step.reason.as_str());
+        }
+        println!("  {}", "原因与解决办法:".bold());
+        for reason in seen {
+            println!("    - {}", reason.yellow());
+        }
         println!(
-            "\n{} 所有可安装项目均已就绪，无需执行安装。",
-            "✓".green().bold()
+            "  装好工具后，再次运行 `{}` 即可补装。",
+            format!("move restore {}", manifest_path.display()).yellow()
         );
+    }
+
+    let customs = custom_shell_steps(&plan);
+    if !customs.is_empty() {
+        println!(
+            "\n{}",
+            format!(
+                "【注意】以下 {} 条自定义命令将原样在本机执行，请确认来源可信：",
+                customs.len()
+            )
+            .yellow()
+            .bold()
+        );
+        // Full commands may embed tokens: show them only on an interactive terminal,
+        // never into redirected output or CI logs.
+        let show_full = stdout_is_terminal();
+        for (name, cmd) in &customs {
+            if show_full {
+                println!(
+                    "  {} {}  {}",
+                    "$".yellow(),
+                    printable(cmd).yellow(),
+                    format!("({})", printable(name)).dimmed()
+                );
+            } else {
+                println!("  - {}", printable(name));
+            }
+        }
+        if !show_full {
+            println!(
+                "  {}",
+                "（输出不是终端，未显示命令内容；在终端中运行 move plan 可查看）".dimmed()
+            );
+        }
+    }
+
+    if to_install == 0 {
+        if missing_tool > 0 || manual_review > 0 {
+            println!(
+                "\n{} 暂无可直接安装的项目，请先处理上方缺少的工具或待手动映射项。",
+                "!".yellow().bold()
+            );
+        } else {
+            println!(
+                "\n{} 所有可安装项目均已就绪，无需执行安装。",
+                "✓".green().bold()
+            );
+        }
         return Ok(());
+    }
+
+    let bootstrap = bootstrap_names(&plan);
+    if !bootstrap.is_empty() {
+        println!(
+            "\n将先自动补装后面要用的工具: {}",
+            bootstrap.join(", ").cyan()
+        );
     }
 
     if !dry_run && !yes {
         println!();
-        if !confirm_prompt(&format!("确认开始执行这 {to_install} 项安装操作吗？"))? {
+        let question = if customs.is_empty() {
+            format!("确认安装这 {to_install} 项？")
+        } else {
+            format!(
+                "确认安装这 {to_install} 项（含 {} 条自定义命令）？",
+                customs.len()
+            )
+        };
+        if !confirm_prompt(&question)? {
             println!("已取消安装（未对系统做任何改动）。");
             return Ok(());
         }
@@ -837,6 +947,51 @@ fn cmd_restore(
     Ok(())
 }
 
+/// Problem counters: highlighted only when non-zero, so a clean plan shows no red/yellow.
+fn warn_count(n: usize, red: bool) -> String {
+    match (n, red) {
+        (0, _) => n.dimmed().to_string(),
+        (_, true) => n.red().bold().to_string(),
+        (_, false) => n.yellow().bold().to_string(),
+    }
+}
+
+/// Tools Move installs first because later steps need them (stage 0).
+fn bootstrap_names(plan: &MigrationPlan) -> Vec<&str> {
+    plan.steps
+        .iter()
+        .filter(|s| s.stage == 0 && s.action == StepAction::Install)
+        .map(|s| s.source_name.as_str())
+        .collect()
+}
+
+fn print_preflight(plan: &MigrationPlan) {
+    for c in &plan.preflight {
+        let icon = if c.ok {
+            "✓".green().to_string()
+        } else {
+            "!".yellow().to_string()
+        };
+        println!("  {icon} {:<26} {}", c.name, c.detail);
+        if let (false, Some(hint)) = (c.ok, &c.fix_hint) {
+            println!("    {} {}", "修复:".yellow(), hint.cyan());
+        }
+    }
+}
+
+/// Raw shell commands written in the manifest (`custom` mappings). They run as-is, so they
+/// are always shown in full before anything executes.
+fn custom_shell_steps(plan: &MigrationPlan) -> Vec<(&str, &str)> {
+    plan.steps
+        .iter()
+        .filter(|s| s.action == StepAction::Install)
+        .filter_map(|s| match &s.exec {
+            Some(ExecSpec::Shell { command }) => Some((s.source_name.as_str(), command.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
 fn confirm_prompt(question: &str) -> Result<bool> {
     print!("{} {} ", question.bold().yellow(), "[y/N]:".bold());
     io::stdout().flush()?;
@@ -913,6 +1068,7 @@ fn parse_linux_distro(raw: Option<&str>, target_os: TargetOs) -> Option<LinuxDis
 
 fn stage_title(stage: u8) -> &'static str {
     match stage {
+        0 => "前置工具",
         1 => "系统包与基础 CLI",
         2 => "语言运行时版本",
         3 => "Python / Node / Rust / Go 全局包与环境",

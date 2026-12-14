@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description.workspace = true
 
 [[bin]]
@@ -18,5 +17,4 @@ move-core = { path = "../move-core" }
 move-providers = { path = "../move-providers" }
 move-registry = { path = "../move-registry" }
 move-tui = { path = "../move-tui" }
-owo-colors.workspace = true
 which.workspace = true

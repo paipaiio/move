@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 #[derive(Debug, Clone)]
@@ -157,4 +159,88 @@ fn resolve_program_for_os(program: &str, args: &[String]) -> (String, Vec<String
         }
     }
     (program.to_string(), args.to_vec())
+}
+
+/// Makes tools installed earlier in this run visible to later steps of the same run.
+/// Package managers add their bin dirs to the *persisted* PATH (Windows registry, shell
+/// profiles), which a running process never sees: without this, `winget install uv` followed
+/// by `uv python install` fails with "program not found" until a new terminal is opened.
+pub fn refresh_path() {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut extra: Vec<PathBuf> = persisted_path_entries();
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".cargo/bin", ".local/bin", "go/bin", ".volta/bin"] {
+            extra.push(home.join(rel));
+        }
+    }
+    if let Some(gopath) = std::env::var_os("GOPATH") {
+        extra.push(PathBuf::from(gopath).join("bin"));
+    }
+    if cfg!(target_os = "macos") {
+        extra.push(PathBuf::from("/opt/homebrew/bin"));
+        extra.push(PathBuf::from("/usr/local/bin"));
+    }
+    if cfg!(target_os = "linux") {
+        extra.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+    }
+    let existing: Vec<PathBuf> = extra.into_iter().filter(|p| p.is_dir()).collect();
+    if let Some(merged) = merge_path(&current, &existing) {
+        std::env::set_var("PATH", merged);
+    }
+}
+
+/// Appends `extra` dirs that are not already in `current`; `None` when nothing changes.
+pub fn merge_path(current: &std::ffi::OsStr, extra: &[PathBuf]) -> Option<OsString> {
+    let mut entries: Vec<PathBuf> = std::env::split_paths(current).collect();
+    let same = |a: &PathBuf, b: &PathBuf| {
+        if cfg!(target_os = "windows") {
+            a.to_string_lossy().to_ascii_lowercase() == b.to_string_lossy().to_ascii_lowercase()
+        } else {
+            a == b
+        }
+    };
+    let before = entries.len();
+    for p in extra {
+        if !p.as_os_str().is_empty() && !entries.iter().any(|e| same(e, p)) {
+            entries.push(p.clone());
+        }
+    }
+    if entries.len() == before {
+        return None;
+    }
+    std::env::join_paths(entries).ok()
+}
+
+/// Machine + user PATH as stored in the Windows registry (empty elsewhere).
+fn persisted_path_entries() -> Vec<PathBuf> {
+    if !cfg!(target_os = "windows") {
+        return Vec::new();
+    }
+    let script = "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')";
+    match run_capture("powershell", &["-NoProfile", "-Command", script]) {
+        Ok(res) if res.success => res
+            .stdout
+            .trim()
+            .split(';')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| PathBuf::from(s.trim()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_path_appends_only_new_dirs() {
+        let a = std::env::temp_dir().join("move-path-a");
+        let b = std::env::temp_dir().join("move-path-b");
+        let current = std::env::join_paths([&a]).unwrap();
+        assert!(merge_path(&current, std::slice::from_ref(&a)).is_none());
+        let merged = merge_path(&current, &[a.clone(), b.clone()]).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(parts, vec![a, b]);
+    }
 }
