@@ -158,3 +158,61 @@ impl MoveManifest {
         self.items.iter().filter(|i| i.selected).count()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MoveManifest;
+
+    #[test]
+    fn legacy_git_warnings_are_read_but_not_saved_again() {
+        let dir =
+            std::env::temp_dir().join(format!("move-legacy-manifest-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("legacy.toml");
+        let resaved = dir.join("resaved.toml");
+        std::fs::write(
+            &legacy,
+            r#"schema_version = "1.0"
+generated_at = "2026-01-01T00:00:00Z"
+
+[source]
+os = "macos"
+arch = "aarch64"
+
+[[items]]
+name = "ripgrep"
+provider = "brew"
+category = "system-package"
+
+[[git_warnings]]
+path = "/home/someone/private-repo"
+remote_url = "https://example.invalid/private.git"
+branch = "private-branch"
+dirty_files = 1
+unpushed_commits = 2
+"#,
+        )
+        .unwrap();
+
+        let manifest = MoveManifest::load_toml(&legacy).unwrap();
+        assert_eq!(manifest.git_warnings.len(), 1);
+        assert_eq!(manifest.items.len(), 1);
+
+        manifest.save_toml(&resaved).unwrap();
+        let saved = std::fs::read_to_string(&resaved).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for value in [
+            "git_warnings",
+            "private-repo",
+            "private-branch",
+            "example.invalid",
+        ] {
+            assert!(
+                !saved.contains(value),
+                "legacy Git metadata re-saved: {value}"
+            );
+        }
+        assert!(saved.contains("ripgrep"));
+    }
+}

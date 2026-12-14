@@ -10,6 +10,7 @@ use move_core::paths::{
 };
 use move_core::planner::{build_plan, PackageTranslator, StepAction};
 use move_core::platform::{run_preflight, HostInfo, LinuxDistro, TargetOs};
+use move_providers::assets::git_audit::{UnpushedStatus, WorkspaceGitWarning};
 use move_providers::{all_providers, collect_local_installed_keys, scan_machine};
 use move_registry::{search_local_candidates, CanonicalRegistry};
 use move_tui::{run_scan_tui, TuiOutcome};
@@ -256,6 +257,32 @@ fn cmd_doctor(registry: &CanonicalRegistry) -> Result<()> {
     Ok(())
 }
 
+fn print_git_warnings(git_warnings: &[WorkspaceGitWarning]) {
+    if git_warnings.is_empty() {
+        return;
+    }
+    println!(
+        "\n{}",
+        "【Git 工作区风险预警（防止换机丢代码）】".red().bold()
+    );
+    for gw in git_warnings {
+        let dirty = gw
+            .dirty_files
+            .map_or_else(|| "无法确认".into(), |n| n.to_string());
+        let unpushed = match gw.unpushed {
+            UnpushedStatus::Count(n) => n.to_string(),
+            UnpushedStatus::NoUpstream => "无法确认（未设置上游）".into(),
+            UnpushedStatus::Unknown => "无法确认（Git 检查失败或上游已不存在）".into(),
+        };
+        println!(
+            "  ⚠ {} (未提交文件: {}, 未推送提交: {})",
+            gw.path.display().to_string().yellow(),
+            dirty,
+            unpushed
+        );
+    }
+}
+
 fn cmd_scan(
     registry: &mut CanonicalRegistry,
     output: Option<PathBuf>,
@@ -282,26 +309,9 @@ fn cmd_scan(
         }
     }
 
-    if !report.git_warnings.is_empty() {
-        println!(
-            "\n{}",
-            "【Git 工作区风险预警（防止换机丢代码）】".red().bold()
-        );
-        for gw in &report.git_warnings {
-            let dirty = gw
-                .dirty_files
-                .map_or_else(|| "无法确认".into(), |n| n.to_string());
-            let unpushed = gw.unpushed_commits.map_or_else(
-                || "无法确认（未设置上游或 Git 检查失败）".into(),
-                |n| n.to_string(),
-            );
-            println!(
-                "  ⚠ {} (未提交文件: {}, 未推送提交: {})",
-                gw.path.display().to_string().yellow(),
-                dirty,
-                unpushed
-            );
-        }
+    // TUI 会占满屏幕，所以 TUI 模式下等退出后再打印 Git 提示。
+    if !use_tui {
+        print_git_warnings(&report.git_warnings);
     }
 
     if use_tui {
@@ -324,6 +334,7 @@ fn cmd_scan(
                 println!("\n已取消保存（未写入清单文件）。");
             }
         }
+        print_git_warnings(&report.git_warnings);
         return Ok(());
     }
 

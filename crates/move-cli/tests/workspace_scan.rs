@@ -118,5 +118,49 @@ fn clean_branch_without_upstream_still_warns() {
     let (local, _) = fixture.scan();
     assert!(local.contains("private-workspace-repo"));
     assert!(local.contains("未提交文件: 0"));
-    assert!(local.contains("未推送提交: 无法确认"));
+    assert!(local.contains("未推送提交: 无法确认（未设置上游）"));
+}
+
+#[test]
+fn branch_with_upstream_reports_unpushed_count() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let clone = fixture.0.join("tracking-clone");
+    git(
+        &fixture.0,
+        &[
+            "clone",
+            "-q",
+            repo.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+
+    let (local, _) = fixture.scan();
+    assert!(
+        !local.contains("tracking-clone"),
+        "in-sync clone should not warn"
+    );
+
+    git(
+        &clone,
+        &[
+            "-c",
+            "user.name=Move Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-qm",
+            "Local only",
+            "--allow-empty",
+        ],
+    );
+    let (local, _) = fixture.scan();
+    let line = local
+        .lines()
+        .find(|line| line.contains("tracking-clone"))
+        .expect("ahead clone should warn");
+    assert!(line.contains("未推送提交: 1"), "{line}");
 }
