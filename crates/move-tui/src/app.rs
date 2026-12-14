@@ -85,6 +85,9 @@ struct TuiState<'a> {
     only_manual_review: bool,
     search_active: bool,
     search_query: String,
+    dirty: bool,
+    show_help: bool,
+    confirm_quit: bool,
     modal: Option<MappingModal>,
     status_msg: String,
     header_area: Rect,
@@ -120,8 +123,11 @@ impl<'a> TuiState<'a> {
             only_manual_review: false,
             search_active: false,
             search_query: String::new(),
+            dirty: false,
+            show_help: false,
+            confirm_quit: false,
             modal: None,
-            status_msg: "就绪：↑↓ 移动，←→/Tab/右键 切区，/ 搜索，t 或点顶栏切平台".into(),
+            status_msg: "就绪：↑↓ 移动，←→/Tab/右键 切区，/ 搜索，t 切平台，? 查看完整帮助".into(),
             header_area: Rect::default(),
             left_area: Rect::default(),
             middle_area: Rect::default(),
@@ -266,6 +272,7 @@ impl<'a> TuiState<'a> {
     fn toggle_current_item(&mut self) {
         if let Some(real_idx) = self.selected_real_item_idx() {
             self.manifest.items[real_idx].selected = !self.manifest.items[real_idx].selected;
+            self.dirty = true;
         }
     }
 
@@ -278,10 +285,14 @@ impl<'a> TuiState<'a> {
         for idx in indices {
             self.manifest.items[idx].selected = !all_selected;
         }
+        self.dirty = true;
     }
 
     fn set_all_in_view(&mut self, value: bool) {
         let indices = self.filtered_indices();
+        if !indices.is_empty() {
+            self.dirty = true;
+        }
         for idx in indices {
             self.manifest.items[idx].selected = value;
         }
@@ -422,6 +433,7 @@ impl<'a> TuiState<'a> {
             }
         }
         self.status_msg = msg;
+        self.dirty = true;
         self.clamp_item_selection();
     }
 }
@@ -459,7 +471,21 @@ fn event_loop(
 
         match event::read()? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
-                if state.modal.is_some() {
+                if state.confirm_quit {
+                    match key.code {
+                        KeyCode::Char('s') => return Ok(TuiOutcome::Save),
+                        KeyCode::Char('q') => return Ok(TuiOutcome::Cancel),
+                        KeyCode::Esc | KeyCode::Char('c') => state.confirm_quit = false,
+                        _ => {}
+                    }
+                } else if state.show_help {
+                    if matches!(
+                        key.code,
+                        KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+                    ) {
+                        state.show_help = false;
+                    }
+                } else if state.modal.is_some() {
                     handle_modal_key(state, key);
                 } else if state.search_active {
                     handle_search_key(state, key);
@@ -467,7 +493,9 @@ fn event_loop(
                     return Ok(outcome);
                 }
             }
-            Event::Mouse(mouse) if state.modal.is_none() => {
+            Event::Mouse(mouse)
+                if state.modal.is_none() && !state.show_help && !state.confirm_quit =>
+            {
                 handle_mouse(state, mouse);
             }
             _ => {}
@@ -521,9 +549,22 @@ fn handle_main_key(state: &mut TuiState<'_>, key: KeyEvent) -> Option<TuiOutcome
                 state.status_msg = "已清除搜索过滤".into();
                 return None;
             }
+            if state.dirty {
+                state.confirm_quit = true;
+                return None;
+            }
             return Some(TuiOutcome::Cancel);
         }
-        KeyCode::Char('q') => return Some(TuiOutcome::Cancel),
+        KeyCode::Char('q') => {
+            if state.dirty {
+                state.confirm_quit = true;
+                return None;
+            }
+            return Some(TuiOutcome::Cancel);
+        }
+        KeyCode::Char('?') => {
+            state.show_help = true;
+        }
         KeyCode::Char('s') => return Some(TuiOutcome::Save),
 
         KeyCode::Char('/') => {
@@ -554,15 +595,11 @@ fn handle_main_key(state: &mut TuiState<'_>, key: KeyEvent) -> Option<TuiOutcome
             ActivePane::Categories => state.move_category(1),
             ActivePane::Items => state.move_item(1),
         },
-        KeyCode::PageDown => {
-            if state.active_pane == ActivePane::Items {
-                state.move_item(10);
-            }
+        KeyCode::PageDown if state.active_pane == ActivePane::Items => {
+            state.move_item(10);
         }
-        KeyCode::PageUp => {
-            if state.active_pane == ActivePane::Items {
-                state.move_item(-10);
-            }
+        KeyCode::PageUp if state.active_pane == ActivePane::Items => {
+            state.move_item(-10);
         }
 
         KeyCode::Enter => match state.active_pane {
@@ -726,6 +763,7 @@ fn handle_modal_key(state: &mut TuiState<'_>, key: KeyEvent) {
             if let Some(m) = state.modal.take() {
                 let name = state.manifest.items[m.item_idx].name.clone();
                 state.manifest.items[m.item_idx].selected = false;
+                state.dirty = true;
                 state.status_msg = format!("已跳过并不再迁移: {name}");
                 state.clamp_item_selection();
             }
@@ -736,6 +774,7 @@ fn handle_modal_key(state: &mut TuiState<'_>, key: KeyEvent) {
                 state.manifest.items[m.item_idx]
                     .target_overrides
                     .remove(&m.target_os);
+                state.dirty = true;
                 state.status_msg = format!("已清除 {name} 在 {} 上的自定义覆盖", m.target_os);
             }
         }
@@ -845,6 +884,12 @@ fn draw_ui(f: &mut Frame, state: &mut TuiState<'_>) {
 
     if state.modal.is_some() {
         draw_mapping_modal(f, state);
+    }
+    if state.show_help {
+        draw_help_modal(f);
+    }
+    if state.confirm_quit {
+        draw_quit_confirm_modal(f);
     }
 }
 
@@ -1273,10 +1318,92 @@ fn draw_keybar(f: &mut Frame, area: Rect) {
         Span::raw("现代链 "),
         Span::styled(" s ", Style::default().fg(Color::Black).bg(Color::Green)),
         Span::raw("保存 "),
+        Span::styled(" ? ", Style::default().fg(Color::Black).bg(Color::White)),
+        Span::raw("帮助 "),
         Span::styled(" q ", Style::default().fg(Color::Black).bg(Color::Red)),
         Span::raw("退出"),
     ]);
     f.render_widget(Paragraph::new(keys), area);
+}
+
+fn draw_help_modal(f: &mut Frame) {
+    let area = centered_rect(68, 17, f.area());
+    f.render_widget(Clear, area);
+    let lines = vec![
+        Line::styled(
+            "【导航与区域切换】",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::raw("  ↑/↓ 或 j/k / 滚轮       在当前聚焦面板内上下移动"),
+        Line::raw("  ←/→、h/l、Tab、右键      在「资产分类」与「软件包列表」间切换焦点"),
+        Line::raw("  鼠标左键                 直接点选分类或包（点复选框/双击勾选）"),
+        Line::raw(""),
+        Line::styled(
+            "【筛选、映射与保存】",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::raw("  空格 / a / n             勾选当前项 / 当前视图全选 / 全不选"),
+        Line::raw("  /                        按包名或来源实时模糊搜索（Esc 清空）"),
+        Line::raw("  t 或点击顶部黄色标签      切换预览目标系统（macos / windows / linux）"),
+        Line::raw("  d                        切换 Linux 发行版预览（debian / fedora / arch）"),
+        Line::raw("  f / m                    仅看待手动映射项 / 切换现代工具链（uv / fnm）"),
+        Line::raw("  e (或待映射项按 Enter)    打开手动映射弹窗（内支持 Ctrl+S 搜候选）"),
+        Line::raw("  s / q                    保存清单并退出 / 退出（有改动会防误退提醒）"),
+        Line::raw(""),
+        Line::styled(
+            "按 Esc / ? / Enter 关闭此帮助窗口",
+            Style::default().fg(Color::Yellow),
+        ),
+    ];
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .title(" Move TUI 完整操作帮助 "),
+    );
+    f.render_widget(p, area);
+}
+
+fn draw_quit_confirm_modal(f: &mut Frame) {
+    let area = centered_rect(58, 7, f.area());
+    f.render_widget(Clear, area);
+    let lines = vec![
+        Line::raw(""),
+        Line::styled(
+            "你有未保存的勾选或手动映射修改，确定直接退出吗？",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" s ", Style::default().fg(Color::Black).bg(Color::Green)),
+            Span::raw(" 保存并退出   "),
+            Span::styled(" q ", Style::default().fg(Color::Black).bg(Color::Red)),
+            Span::raw(" 放弃改动退出   "),
+            Span::styled(" Esc ", Style::default().fg(Color::Black).bg(Color::Cyan)),
+            Span::raw(" 返回继续编辑"),
+        ]),
+    ];
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .title(" 未保存改动确认 "),
+    );
+    f.render_widget(p, area);
 }
 
 fn draw_mapping_modal(f: &mut Frame, state: &TuiState<'_>) {

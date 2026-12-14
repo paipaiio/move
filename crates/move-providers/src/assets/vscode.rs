@@ -3,11 +3,13 @@ use move_core::manifest::{ItemCategory, PackageItem};
 use move_core::provider::{Provider, ScanOutput};
 use move_core::runner::run_capture;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 pub struct IdeExtensionProvider {
     id: &'static str,
     display_name: &'static str,
     exe: &'static str,
+    macos_app_bin: &'static str,
 }
 
 impl IdeExtensionProvider {
@@ -16,6 +18,7 @@ impl IdeExtensionProvider {
             id: "vscode",
             display_name: "VS Code 插件",
             exe: "code",
+            macos_app_bin: "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
         }
     }
 
@@ -24,6 +27,7 @@ impl IdeExtensionProvider {
             id: "cursor",
             display_name: "Cursor 插件",
             exe: "cursor",
+            macos_app_bin: "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
         }
     }
 
@@ -32,7 +36,21 @@ impl IdeExtensionProvider {
             id: "windsurf",
             display_name: "Windsurf 插件",
             exe: "windsurf",
+            macos_app_bin: "/Applications/Windsurf.app/Contents/Resources/app/bin/windsurf",
         }
+    }
+
+    fn resolve_exe(&self) -> Option<String> {
+        if let Ok(p) = which::which(self.exe) {
+            return Some(p.to_string_lossy().to_string());
+        }
+        if cfg!(target_os = "macos") {
+            let p = PathBuf::from(self.macos_app_bin);
+            if p.is_file() {
+                return Some(self.macos_app_bin.to_string());
+            }
+        }
+        None
     }
 }
 
@@ -50,12 +68,15 @@ impl Provider for IdeExtensionProvider {
     }
 
     fn is_available(&self) -> bool {
-        which::which(self.exe).is_ok()
+        self.resolve_exe().is_some()
     }
 
     fn scan(&self) -> Result<ScanOutput> {
         let mut out = ScanOutput::default();
-        let res = run_capture(self.exe, &["--list-extensions", "--show-versions"])?;
+        let Some(exe) = self.resolve_exe() else {
+            return Ok(out);
+        };
+        let res = run_capture(&exe, &["--list-extensions", "--show-versions"])?;
         if !res.success {
             return Ok(out);
         }

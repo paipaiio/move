@@ -201,3 +201,53 @@ pub fn build_plan<T: PackageTranslator>(
         steps,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_already_installed_by_provider_and_canonical_id() {
+        let mut plan = MigrationPlan {
+            source_os: TargetOs::Macos,
+            target_os: TargetOs::Windows,
+            target_linux_distro: None,
+            preflight: vec![],
+            steps: vec![
+                PlanStep {
+                    id: "brew:ripgrep".into(),
+                    stage: 1,
+                    category: ItemCategory::SystemPackage,
+                    source_name: "ripgrep".into(),
+                    source_provider: "brew".into(),
+                    canonical_id: Some("ripgrep".into()),
+                    target_provider: Some("winget".into()),
+                    target_package: Some("BurntSushi.ripgrep.MSVC".into()),
+                    exec: Some(ExecSpec::structured("winget", ["install", "ripgrep"])),
+                    action: StepAction::Install,
+                    reason: String::new(),
+                },
+                PlanStep {
+                    id: "npm-global:wrangler".into(),
+                    stage: 3,
+                    category: ItemCategory::NodePackage,
+                    source_name: "wrangler".into(),
+                    source_provider: "npm-global".into(),
+                    canonical_id: None,
+                    target_provider: Some("npm-global".into()),
+                    target_package: Some("wrangler".into()),
+                    exec: Some(ExecSpec::structured("npm", ["install", "-g", "wrangler"])),
+                    action: StepAction::Install,
+                    reason: String::new(),
+                },
+            ],
+        };
+
+        let mut installed = HashSet::new();
+        installed.insert("canonical:ripgrep".to_string());
+        plan.mark_already_installed(&installed);
+
+        assert_eq!(plan.steps[0].action, StepAction::AlreadyInstalled);
+        assert_eq!(plan.steps[1].action, StepAction::Install);
+    }
+}

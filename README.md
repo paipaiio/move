@@ -186,7 +186,8 @@ move restore --resume
 | 一键只看待手动映射项（集中清理黄标） | `f` |
 | 切换「现代工具链优先」（`pyenv`/`pipx` → `uv`，`nvm` → `fnm`） | `m` |
 | 当前视图全选 / 全不选 | `a` / `n` |
-| 保存清单并退出 / 取消退出 | `s` / `q` 或 `Esc` |
+| 弹出完整快捷键帮助窗口 | `?` |
+| 保存清单并退出 / 退出（有未保存改动自动防误退提醒） | `s` / `q` 或 `Esc` |
 
 > **提示**：在「手动映射」弹窗中默认勾选了 `Ctrl+G 记住到个人映射库`，确认后会自动写入 `~/.config/move/registry.toml`，以后每次换机自动生效；不想迁的软件按 `Ctrl+X` 即可一键跳过。
 
@@ -228,6 +229,7 @@ move restore --resume
 | `move resolve [MANIFEST\|DIR] [--target-os OS]` | 交互式逐个处理「待手动映射」项（同系统自动搜索候选） |
 | `move restore [MANIFEST\|DIR] [-y] [-v] [--dry-run] [--resume] [--modern]` | 幂等跳过已安装包 + `[y/N]` 确认 + DAG 重建 + 断点续传 |
 | `move map <PKG> [--set provider:pkg]` | 查询或写入跨平台包名映射 |
+| `move update [--check] [--version TAG] [-y]` | 检查并原地自更新到最新 Release（含 SHA256 校验与 Windows `.exe` 热替换） |
 
 ---
 

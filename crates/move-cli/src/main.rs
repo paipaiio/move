@@ -1,3 +1,5 @@
+mod update;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use move_core::executor::{execute_plan, ExecuteOptions, StepStatus};
@@ -128,9 +130,25 @@ enum Commands {
         #[arg(long)]
         set: Option<String>,
     },
+
+    /// 检查并原地自更新 Move 到最新 GitHub Release（含 SHA256 完整性校验）
+    Update {
+        /// 仅检查是否有新版本，不下载替换
+        #[arg(long)]
+        check: bool,
+
+        /// 指定更新到某个版本标签（例如 v0.1.2）
+        #[arg(long)]
+        version: Option<String>,
+
+        /// 跳过更新前的 [y/N] 确认提示
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 fn main() -> Result<()> {
+    update::cleanup_old_binaries();
     let cli = Cli::parse();
     let mut registry = CanonicalRegistry::load_with_user_overrides()?;
 
@@ -174,6 +192,11 @@ fn main() -> Result<()> {
             state,
         ),
         Commands::Map { package, set } => cmd_map(&mut registry, &package, set),
+        Commands::Update {
+            check,
+            version,
+            yes,
+        } => update::run_self_update(check, version, yes),
     }
 }
 
@@ -528,7 +551,12 @@ fn cmd_plan(
     let loaded = MoveManifest::load_toml(&manifest_path)?;
     let target_os = target_os.unwrap_or_else(TargetOs::current);
     let distro = parse_linux_distro(linux_distro.as_deref(), target_os);
-    let plan = build_plan(&loaded, target_os, distro, modern, registry);
+    let mut plan = build_plan(&loaded, target_os, distro, modern, registry);
+
+    if target_os == TargetOs::current() {
+        let installed = collect_local_installed_keys(registry);
+        plan.mark_already_installed(&installed);
+    }
 
     println!(
         "{} {} -> {}{}",
@@ -554,11 +582,13 @@ fn cmd_plan(
     }
 
     let install_cnt = plan.count_by_action(StepAction::Install);
+    let exists_cnt = plan.count_by_action(StepAction::AlreadyInstalled);
     let skip_cnt = plan.count_by_action(StepAction::SkipIncompatible);
     let manual_cnt = plan.count_by_action(StepAction::NeedsManualReview);
     println!(
-        "\n【执行计划统计】 自动安装: {}  |  不兼容跳过: {}  |  待人工确认: {}",
+        "\n【执行计划统计】 即将安装: {}  |  本机已装: {}  |  不兼容跳过: {}  |  待人工确认: {}",
         install_cnt.green().bold(),
+        exists_cnt.cyan(),
         skip_cnt.dimmed(),
         manual_cnt.yellow().bold()
     );

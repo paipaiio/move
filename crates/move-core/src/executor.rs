@@ -88,7 +88,10 @@ where
     F: FnMut(usize, usize, &str, StepStatus, Option<&str>),
 {
     let mut state = if opts.resume && state_path.exists() {
-        RestoreState::load(state_path)?
+        match RestoreState::load(state_path) {
+            Ok(prev) if prev.manifest_path == manifest_path => prev,
+            _ => RestoreState::new(manifest_path),
+        }
     } else {
         RestoreState::new(manifest_path)
     };
@@ -200,14 +203,20 @@ where
                 );
             }
             Ok(res) => {
-                let err_msg = res
+                let raw_err = res
                     .stderr
                     .lines()
                     .rev()
                     .find(|l| !l.trim().is_empty())
                     .or_else(|| res.stdout.lines().rev().find(|l| !l.trim().is_empty()))
-                    .unwrap_or("command exited with non-zero status")
-                    .to_string();
+                    .unwrap_or("command exited with non-zero status");
+                let err_msg = if res.stderr.contains("externally-managed-environment") {
+                    format!(
+                        "{raw_err}（PEP 668 限制：建议改用 `move restore --modern` 通过 uv 安装）"
+                    )
+                } else {
+                    raw_err.to_string()
+                };
                 summary.failed += 1;
                 summary
                     .failures
@@ -263,4 +272,83 @@ where
     }
 
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::ItemCategory;
+    use crate::planner::PlanStep;
+    use crate::platform::TargetOs;
+
+    #[test]
+    fn resume_ignores_state_from_different_manifest() {
+        let tmp = std::env::temp_dir().join(format!("move-state-test-{}.json", std::process::id()));
+        let mut prev = RestoreState::new("/old/manifest.toml");
+        prev.records.insert(
+            "brew:git".into(),
+            StepRecord {
+                id: "brew:git".into(),
+                status: StepStatus::Succeeded,
+                command: None,
+                error: None,
+                updated_at: Utc::now(),
+            },
+        );
+        prev.save(&tmp).unwrap();
+
+        let plan = MigrationPlan {
+            source_os: TargetOs::Macos,
+            target_os: TargetOs::Macos,
+            target_linux_distro: None,
+            preflight: vec![],
+            steps: vec![PlanStep {
+                id: "brew:git".into(),
+                stage: 1,
+                category: ItemCategory::SystemPackage,
+                source_name: "git".into(),
+                source_provider: "brew".into(),
+                canonical_id: Some("git".into()),
+                target_provider: Some("brew".into()),
+                target_package: Some("git".into()),
+                exec: Some(ExecSpec::structured("brew", ["install", "git"])),
+                action: StepAction::Install,
+                reason: String::new(),
+            }],
+        };
+
+        // Different manifest path -> should NOT skip via stale state
+        let s1 = execute_plan(
+            &plan,
+            "/new/manifest.toml",
+            &tmp,
+            ExecuteOptions {
+                dry_run: true,
+                resume: true,
+                verbose: false,
+            },
+            |_, _, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(s1.resumed_skipped, 0);
+        assert_eq!(s1.succeeded, 1);
+
+        // Same manifest path -> SHOULD skip via state
+        let s2 = execute_plan(
+            &plan,
+            "/old/manifest.toml",
+            &tmp,
+            ExecuteOptions {
+                dry_run: true,
+                resume: true,
+                verbose: false,
+            },
+            |_, _, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(s2.resumed_skipped, 1);
+        assert_eq!(s2.succeeded, 0);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
