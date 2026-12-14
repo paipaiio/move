@@ -98,6 +98,8 @@ move scan --tui -o ~/Desktop/backup     # 传入文件夹会自动存为 ~/Deskt
 move scan --tui --workspace ~/Projects
 ```
 
+Git 巡检提示仅显示在终端，不写入清单。未配置上游或 Git 检查失败时，未推送状态会标为无法确认；重装前仍应核对远端或备份本地分支。
+
 生成的 `move-manifest.toml` 是完全人类可读的纯文本 TOML，你可以随时放进 Git 仓库备份，或用 `move review move-manifest.toml` 重新打开 TUI 微调：
 
 ```toml

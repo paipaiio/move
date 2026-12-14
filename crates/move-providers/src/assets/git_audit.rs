@@ -1,73 +1,90 @@
-use move_core::manifest::GitRepoWarning;
 use std::path::Path;
 use std::process::Command;
 
-/// Audits immediate (and 2-level nested) git repositories inside `workspace_dir`
-/// to warn about uncommitted changes or unpushed commits before wiping an old machine.
-pub fn audit_workspace_git_repos(workspace_dir: &Path) -> Vec<GitRepoWarning> {
-    let mut warnings = Vec::new();
+#[derive(Debug)]
+pub struct WorkspaceGitWarning {
+    pub path: std::path::PathBuf,
+    pub dirty_files: Option<usize>,
+    pub unpushed: UnpushedStatus,
+}
+
+/// How many local commits the current branch has that its upstream does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpushedStatus {
+    Count(usize),
+    /// The current branch has no upstream configured, or HEAD is detached.
+    NoUpstream,
+    /// Git failed, or the configured upstream no longer exists.
+    Unknown,
+}
+
+/// Reports workspace risks locally. A failed Git check is unknown, not zero.
+pub fn audit_workspace_git_repos(workspace_dir: &Path) -> Vec<WorkspaceGitWarning> {
     let mut repo_dirs = Vec::new();
     collect_git_repos(workspace_dir, 0, 2, &mut repo_dirs);
 
-    for repo in repo_dirs {
-        let status_out = Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&repo)
-            .output();
-        let dirty_files = status_out
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .count()
-            })
-            .unwrap_or(0);
+    repo_dirs
+        .into_iter()
+        .filter_map(|path| {
+            let (dirty_files, unpushed) =
+                match git_output(&path, &["status", "--porcelain=v2", "--branch"]) {
+                    Some(out) => {
+                        let status = parse_status_v2(&out);
+                        (Some(status.0), status.1)
+                    }
+                    None => (None, UnpushedStatus::Unknown),
+                };
 
-        let unpushed_out = Command::new("git")
-            .args(["rev-list", "@{u}..HEAD", "--count"])
-            .current_dir(&repo)
-            .output();
-        let unpushed_commits = unpushed_out
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-            })
-            .unwrap_or(0);
+            (dirty_files != Some(0) || unpushed != UnpushedStatus::Count(0)).then_some(
+                WorkspaceGitWarning {
+                    path,
+                    dirty_files,
+                    unpushed,
+                },
+            )
+        })
+        .collect()
+}
 
-        if dirty_files > 0 || unpushed_commits > 0 {
-            let remote_url = Command::new("git")
-                .args(["config", "--get", "remote.origin.url"])
-                .current_dir(&repo)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty());
+/// Parses `git status --porcelain=v2 --branch` into (dirty entries, unpushed status).
+fn parse_status_v2(out: &str) -> (usize, UnpushedStatus) {
+    let mut dirty = 0;
+    let mut detached = false;
+    let mut has_upstream = false;
+    let mut ahead = None;
 
-            let branch = Command::new("git")
-                .args(["branch", "--show-current"])
-                .current_dir(&repo)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty());
-
-            warnings.push(GitRepoWarning {
-                path: repo.to_string_lossy().to_string(),
-                remote_url,
-                branch,
-                dirty_files,
-                unpushed_commits,
-            });
+    for line in out.lines() {
+        if let Some(header) = line.strip_prefix("# ") {
+            if header == "branch.head (detached)" {
+                detached = true;
+            } else if header.starts_with("branch.upstream ") {
+                has_upstream = true;
+            } else if let Some(ab) = header.strip_prefix("branch.ab +") {
+                ahead = ab.split_whitespace().next().and_then(|n| n.parse().ok());
+            }
+        } else if !line.trim().is_empty() {
+            dirty += 1;
         }
     }
 
-    warnings
+    let unpushed = match (detached || !has_upstream, ahead) {
+        (true, _) => UnpushedStatus::NoUpstream,
+        (false, Some(n)) => UnpushedStatus::Count(n),
+        (false, None) => UnpushedStatus::Unknown,
+    };
+    (dirty, unpushed)
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn collect_git_repos(
@@ -98,5 +115,34 @@ fn collect_git_repos(
             continue;
         }
         collect_git_repos(&p, depth + 1, max_depth, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_status_v2, UnpushedStatus};
+
+    #[test]
+    fn status_without_upstream_is_reported_as_no_upstream() {
+        let out = "# branch.oid abc\n# branch.head main\n? new.txt\n";
+        assert_eq!(parse_status_v2(out), (1, UnpushedStatus::NoUpstream));
+    }
+
+    #[test]
+    fn status_with_upstream_counts_ahead_commits() {
+        let out = "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -1\n";
+        assert_eq!(parse_status_v2(out), (0, UnpushedStatus::Count(2)));
+    }
+
+    #[test]
+    fn status_with_missing_upstream_is_unknown() {
+        let out = "# branch.oid abc\n# branch.head main\n# branch.upstream origin/gone\n";
+        assert_eq!(parse_status_v2(out), (0, UnpushedStatus::Unknown));
+    }
+
+    #[test]
+    fn detached_head_is_reported_as_no_upstream() {
+        let out = "# branch.oid abc\n# branch.head (detached)\n1 .M N... 100644 100644 100644 a b file.rs\n";
+        assert_eq!(parse_status_v2(out), (1, UnpushedStatus::NoUpstream));
     }
 }
