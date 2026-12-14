@@ -842,3 +842,199 @@ brew_cask = "font-jetbrains-mono"
 aliases = ["font-jetbrains-mono", "font-jetbrains-mono-nerd-font"]
 scoop = "JetBrainsMono-NF"
 pacman = "ttf-jetbrains-mono"
+
+# --- Expanded DevOps, Networking & Modern CLI Tools (v0.2) ---
+
+[[package]]
+id = "docker-compose"
+description = "Define and run multi-container Docker applications"
+brew = "docker-compose"
+winget = "Docker.DockerCompose"
+scoop = "docker-compose"
+apt = "docker-compose-plugin"
+dnf = "docker-compose-plugin"
+pacman = "docker-compose"
+
+[[package]]
+id = "dotnet"
+description = ".NET SDK"
+brew = "dotnet"
+aliases = ["dotnet-sdk"]
+winget = "Microsoft.DotNet.SDK.9"
+scoop = "dotnet-sdk"
+pacman = "dotnet-sdk"
+
+[[package]]
+id = "hugo"
+description = "Fast static site generator"
+brew = "hugo"
+winget = "Hugo.Hugo.Extended"
+scoop = "hugo-extended"
+apt = "hugo"
+dnf = "hugo"
+pacman = "hugo"
+
+[[package]]
+id = "iperf3"
+description = "Network bandwidth measurement tool"
+brew = "iperf3"
+scoop = "iperf3"
+apt = "iperf3"
+dnf = "iperf3"
+pacman = "iperf3"
+
+[[package]]
+id = "fio"
+description = "Flexible I/O tester"
+brew = "fio"
+winget = "fio.fio"
+scoop = "fio"
+apt = "fio"
+dnf = "fio"
+pacman = "fio"
+
+[[package]]
+id = "gnu-tar"
+description = "GNU version of the tar archiving utility"
+brew = "gnu-tar"
+aliases = ["tar"]
+scoop = "tar"
+apt = "tar"
+dnf = "tar"
+pacman = "tar"
+
+[[package]]
+id = "dnsmasq"
+description = "Lightweight DNS forwarder and DHCP server"
+brew = "dnsmasq"
+apt = "dnsmasq"
+dnf = "dnsmasq"
+pacman = "dnsmasq"
+
+[[package]]
+id = "netcat"
+description = "Utility for reading/writing network connections"
+brew = "netcat"
+aliases = ["nc", "nmap-ncat"]
+scoop = "netcat"
+apt = "netcat-openbsd"
+dnf = "nmap-ncat"
+pacman = "openbsd-netcat"
+
+[[package]]
+id = "tcpdump"
+description = "Command-line packet analyzer"
+brew = "tcpdump"
+apt = "tcpdump"
+dnf = "tcpdump"
+pacman = "tcpdump"
+
+[[package]]
+id = "sqlcipher"
+description = "SQLite extension providing 256-bit AES encryption"
+brew = "sqlcipher"
+apt = "sqlcipher"
+dnf = "sqlcipher"
+pacman = "sqlcipher"
+
+[[package]]
+id = "codex"
+description = "OpenAI Codex CLI"
+brew_cask = "codex"
+npm = "@openai/codex"
+
+[[package]]
+id = "gemini-cli"
+description = "Google Gemini CLI"
+brew = "gemini-cli"
+npm = "@google/gemini-cli"
+
+[[package]]
+id = "claude-code"
+description = "Anthropic Claude Code CLI"
+aliases = ["@anthropic-ai/claude-code"]
+npm = "@anthropic-ai/claude-code"
+
+[[package]]
+id = "bc"
+description = "Arbitrary precision numeric processing language"
+brew = "bc"
+apt = "bc"
+dnf = "bc"
+pacman = "bc"
+
+[[package]]
+id = "7zip"
+description = "High compression file archiver"
+brew = "sevenzip"
+aliases = ["p7zip", "7zip", "sevenzip"]
+winget = "7zip.7zip"
+scoop = "7zip"
+apt = "7zip"
+dnf = "p7zip"
+pacman = "7zip"
+
+[[package]]
+id = "act"
+description = "Run GitHub Actions locally"
+brew = "act"
+winget = "nektos.act"
+scoop = "act"
+pacman = "act"
+
+[[package]]
+id = "k9s"
+description = "Kubernetes CLI to manage clusters in style"
+brew = "k9s"
+winget = "Derailed.k9s"
+scoop = "k9s"
+pacman = "k9s"
+
+[[package]]
+id = "caddy"
+description = "Fast, extensible web server with automatic HTTPS"
+brew = "caddy"
+winget = "CaddyServer.Caddy"
+scoop = "caddy"
+apt = "caddy"
+dnf = "caddy"
+pacman = "caddy"
+
+[[package]]
+id = "nginx"
+description = "HTTP and reverse proxy server"
+brew = "nginx"
+scoop = "nginx"
+apt = "nginx"
+dnf = "nginx"
+pacman = "nginx"
+
+[[package]]
+id = "mkcert"
+description = "Simple zero-config tool to make locally trusted development certificates"
+brew = "mkcert"
+winget = "FiloSottile.mkcert"
+scoop = "mkcert"
+apt = "mkcert"
+pacman = "mkcert"
+
+[[package]]
+id = "rclone"
+description = "Rsync for cloud storage"
+brew = "rclone"
+winget = "Rclone.Rclone"
+scoop = "rclone"
+apt = "rclone"
+dnf = "rclone"
+pacman = "rclone"
+
+[[package]]
+id = "yt-dlp"
+description = "Feature-rich command-line audio/video downloader"
+brew = "yt-dlp"
+winget = "yt-dlp.yt-dlp"
+scoop = "yt-dlp"
+apt = "yt-dlp"
+dnf = "yt-dlp"
+pacman = "yt-dlp"
+uv = "yt-dlp"

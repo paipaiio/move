@@ -27,15 +27,19 @@ impl Provider for CondaEnvProvider {
     }
 
     fn is_available(&self) -> bool {
-        which::which("conda").is_ok() || which::which("mamba").is_ok()
+        which::which("conda").is_ok()
+            || which::which("mamba").is_ok()
+            || which::which("micromamba").is_ok()
     }
 
     fn scan(&self) -> Result<ScanOutput> {
         let mut out = ScanOutput::default();
         let exe = if which::which("conda").is_ok() {
             "conda"
-        } else {
+        } else if which::which("mamba").is_ok() {
             "mamba"
+        } else {
+            "micromamba"
         };
 
         let res = run_capture(exe, &["info", "--envs", "--json"])?;

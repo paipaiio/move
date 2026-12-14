@@ -6,8 +6,9 @@ pub mod system;
 
 use move_core::manifest::{MoveManifest, PackageItem};
 use move_core::platform::HostInfo;
-use move_core::provider::Provider;
+use move_core::provider::{Provider, ScanOutput};
 use move_registry::CanonicalRegistry;
+use std::collections::HashSet;
 use std::path::Path;
 
 pub fn all_providers() -> Vec<Box<dyn Provider>> {
@@ -31,8 +32,10 @@ pub fn all_providers() -> Vec<Box<dyn Provider>> {
         Box::new(node::runtimes::NodeRuntimeProvider),
         Box::new(node::globals::NpmGlobalProvider),
         Box::new(node::globals::PnpmGlobalProvider),
+        Box::new(node::globals::YarnGlobalProvider),
         Box::new(node::globals::BunGlobalProvider),
-        // Layer 3: Rust & Go
+        // Layer 2 & 3: Polyglot / Rust / Go
+        Box::new(lang::mise::MiseProvider),
         Box::new(lang::cargo::CargoGlobalProvider),
         Box::new(lang::go::GoBinProvider),
         // Layer 4: IDE Extensions
@@ -48,8 +51,8 @@ pub struct FullScanReport {
     pub warnings: Vec<String>,
 }
 
-/// Scans all available providers on the current machine and enriches every item
-/// with Canonical IDs from `registry`.
+/// Scans all available providers in parallel using scoped OS threads,
+/// preserving deterministic provider order in the output manifest.
 pub fn scan_machine(
     registry: &CanonicalRegistry,
     only_providers: Option<&[String]>,
@@ -58,18 +61,41 @@ pub fn scan_machine(
     let mut manifest = MoveManifest::new(HostInfo::current());
     let mut report = FullScanReport::default();
 
-    for provider in all_providers() {
-        if let Some(filter) = only_providers {
-            if !filter.iter().any(|f| f.eq_ignore_ascii_case(provider.id())) {
-                continue;
+    let providers: Vec<Box<dyn Provider>> = all_providers()
+        .into_iter()
+        .filter(|p| {
+            if let Some(filter) = only_providers {
+                if !filter.iter().any(|f| f.eq_ignore_ascii_case(p.id())) {
+                    return false;
+                }
             }
-        }
+            p.is_available()
+        })
+        .collect();
 
-        if !provider.is_available() {
-            continue;
-        }
+    let results: Vec<(String, Result<ScanOutput, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = providers
+            .iter()
+            .map(|p| {
+                scope.spawn(move || {
+                    let name = p.display_name().to_string();
+                    let res = p.scan().map_err(|e| e.to_string());
+                    (name, res)
+                })
+            })
+            .collect();
 
-        match provider.scan() {
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| ("unknown".into(), Err("provider thread panicked".into())))
+            })
+            .collect()
+    });
+
+    for (display_name, res) in results {
+        match res {
             Ok(mut out) => {
                 let count = out.items.len() + out.conda_envs.len();
                 for item in &mut out.items {
@@ -78,14 +104,12 @@ pub fn scan_machine(
                 manifest.items.extend(out.items);
                 manifest.conda_envs.extend(out.conda_envs);
                 report.warnings.extend(out.warnings);
-                report
-                    .scanned_providers
-                    .push((provider.display_name().to_string(), count));
+                report.scanned_providers.push((display_name, count));
             }
             Err(err) => {
                 report
                     .warnings
-                    .push(format!("{} 扫描失败: {err}", provider.display_name()));
+                    .push(format!("{display_name} 扫描失败: {err}"));
             }
         }
     }
@@ -95,6 +119,23 @@ pub fn scan_machine(
     }
 
     (manifest, report)
+}
+
+/// Scans the local machine in parallel to build an index of already-installed packages
+/// for idempotent auto-skip during `move restore`.
+pub fn collect_local_installed_keys(registry: &CanonicalRegistry) -> HashSet<String> {
+    let (local_manifest, _) = scan_machine(registry, None, None);
+    let mut keys = HashSet::new();
+    for item in local_manifest.items {
+        let p = item.provider.to_ascii_lowercase();
+        let n = item.name.to_ascii_lowercase();
+        keys.insert(format!("{p}:{n}"));
+        keys.insert(format!("pkg:{n}"));
+        if let Some(cid) = item.canonical_id {
+            keys.insert(format!("canonical:{}", cid.to_ascii_lowercase()));
+        }
+    }
+    keys
 }
 
 fn enrich_canonical(item: &mut PackageItem, registry: &CanonicalRegistry) {

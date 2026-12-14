@@ -2,7 +2,7 @@ pub mod os_filters;
 
 use anyhow::{Context, Result};
 use move_core::manifest::{PackageItem, TargetOverride};
-use move_core::planner::{PackageTranslator, PlanStep, StepAction};
+use move_core::planner::{ExecSpec, PackageTranslator, PlanStep, StepAction};
 use move_core::platform::{LinuxDistro, TargetOs};
 use move_core::runner::run_capture;
 use serde::{Deserialize, Serialize};
@@ -76,7 +76,6 @@ impl CanonicalRegistry {
         dirs::config_dir().map(|d| d.join("move").join("registry.toml"))
     }
 
-    /// Persists a user-defined mapping to `~/.config/move/registry.toml` and updates `self` in memory.
     pub fn upsert_user_mapping(
         &mut self,
         source_name: &str,
@@ -121,7 +120,6 @@ impl CanonicalRegistry {
             format!("# Move User Custom Package Registry\n# Automatically merged on top of built-in registry.\n\n{serialized}"),
         )?;
 
-        // Reload in-memory registry so changes take effect immediately
         *self = Self::load_with_user_overrides()?;
         Ok(path)
     }
@@ -204,13 +202,13 @@ impl CanonicalRegistry {
         target_os: TargetOs,
         linux_distro: Option<LinuxDistro>,
         prefer_modern: bool,
-    ) -> Option<(String, String, String)> {
+    ) -> Option<(String, String, ExecSpec)> {
         if prefer_modern {
             if let Some(uv_pkg) = &pkg.uv {
                 return Some((
                     "uv-tool".into(),
                     uv_pkg.clone(),
-                    build_install_command("uv-tool", uv_pkg),
+                    build_exec_spec("uv-tool", uv_pkg),
                 ));
             }
         }
@@ -221,14 +219,14 @@ impl CanonicalRegistry {
                     return Some((
                         "brew".into(),
                         formula.clone(),
-                        build_install_command("brew", formula),
+                        build_exec_spec("brew", formula),
                     ));
                 }
                 if let Some(cask) = &pkg.brew_cask {
                     return Some((
                         "brew-cask".into(),
                         cask.clone(),
-                        build_install_command("brew-cask", cask),
+                        build_exec_spec("brew-cask", cask),
                     ));
                 }
             }
@@ -237,14 +235,14 @@ impl CanonicalRegistry {
                     return Some((
                         "winget".into(),
                         winget.clone(),
-                        build_install_command("winget", winget),
+                        build_exec_spec("winget", winget),
                     ));
                 }
                 if let Some(scoop) = &pkg.scoop {
                     return Some((
                         "scoop".into(),
                         scoop.clone(),
-                        build_install_command("scoop", scoop),
+                        build_exec_spec("scoop", scoop),
                     ));
                 }
             }
@@ -253,20 +251,12 @@ impl CanonicalRegistry {
                 match distro {
                     LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => {
                         if let Some(apt) = &pkg.apt {
-                            return Some((
-                                "apt".into(),
-                                apt.clone(),
-                                build_install_command("apt", apt),
-                            ));
+                            return Some(("apt".into(), apt.clone(), build_exec_spec("apt", apt)));
                         }
                     }
                     LinuxDistro::FedoraRhel => {
                         if let Some(dnf) = &pkg.dnf {
-                            return Some((
-                                "dnf".into(),
-                                dnf.clone(),
-                                build_install_command("dnf", dnf),
-                            ));
+                            return Some(("dnf".into(), dnf.clone(), build_exec_spec("dnf", dnf)));
                         }
                     }
                     LinuxDistro::Arch => {
@@ -274,17 +264,13 @@ impl CanonicalRegistry {
                             return Some((
                                 "pacman".into(),
                                 pacman.clone(),
-                                build_install_command("pacman", pacman),
+                                build_exec_spec("pacman", pacman),
                             ));
                         }
                     }
                 }
                 if let Some(brew) = &pkg.brew {
-                    return Some((
-                        "brew".into(),
-                        brew.clone(),
-                        build_install_command("brew", brew),
-                    ));
+                    return Some(("brew".into(), brew.clone(), build_exec_spec("brew", brew)));
                 }
             }
         }
@@ -293,21 +279,21 @@ impl CanonicalRegistry {
             return Some((
                 "uv-tool".into(),
                 uv_pkg.clone(),
-                build_install_command("uv-tool", uv_pkg),
+                build_exec_spec("uv-tool", uv_pkg),
             ));
         }
         if let Some(npm_pkg) = &pkg.npm {
             return Some((
                 "npm-global".into(),
                 npm_pkg.clone(),
-                build_install_command("npm-global", npm_pkg),
+                build_exec_spec("npm-global", npm_pkg),
             ));
         }
         if let Some(cargo_pkg) = &pkg.cargo {
             return Some((
                 "cargo".into(),
                 cargo_pkg.clone(),
-                build_install_command("cargo", cargo_pkg),
+                build_exec_spec("cargo", cargo_pkg),
             ));
         }
 
@@ -315,29 +301,53 @@ impl CanonicalRegistry {
     }
 }
 
-pub fn build_install_command(provider: &str, pkg: &str) -> String {
+/// Builds a safe structured `ExecSpec` (no shell injection or PowerShell `@` splatting bugs).
+pub fn build_exec_spec(provider: &str, pkg: &str) -> ExecSpec {
     match provider {
-        "brew" => format!("brew install {pkg}"),
-        "brew-cask" => format!("brew install --cask {pkg}"),
-        "winget" => format!(
-            "winget install --id {pkg} --exact --accept-source-agreements --accept-package-agreements"
+        "brew" => ExecSpec::structured("brew", ["install", pkg]),
+        "brew-cask" => ExecSpec::structured("brew", ["install", "--cask", pkg]),
+        "winget" => ExecSpec::structured(
+            "winget",
+            [
+                "install",
+                "--id",
+                pkg,
+                "--exact",
+                "--accept-source-agreements",
+                "--accept-package-agreements",
+            ],
         ),
-        "scoop" => format!("scoop install {pkg}"),
-        "apt" => format!("sudo apt-get install -y {pkg}"),
-        "dnf" => format!("sudo dnf install -y {pkg}"),
-        "pacman" => format!("sudo pacman -S --noconfirm --needed {pkg}"),
-        "uv-tool" => format!("uv tool install {pkg}"),
-        "pipx" => format!("pipx install {pkg}"),
-        "pip" => format!("python3 -m pip install {pkg}"),
-        "npm-global" => format!("npm install -g {pkg}"),
-        "pnpm-global" => format!("pnpm add -g {pkg}"),
-        "cargo" => format!("cargo install {pkg}"),
-        "custom" => pkg.to_string(),
-        other => format!("{other} install {pkg}"),
+        "scoop" => ExecSpec::structured("scoop", ["install", pkg]),
+        "apt" => ExecSpec::structured("sudo", ["apt-get", "install", "-y", pkg]),
+        "dnf" => ExecSpec::structured("sudo", ["dnf", "install", "-y", pkg]),
+        "pacman" => ExecSpec::structured("sudo", ["pacman", "-S", "--noconfirm", "--needed", pkg]),
+        "uv-tool" => ExecSpec::structured("uv", ["tool", "install", pkg]),
+        "uv-python" => ExecSpec::structured("uv", ["python", "install", pkg]),
+        "uv-pip" => ExecSpec::structured("uv", ["pip", "install", "--system", pkg]),
+        "pipx" => ExecSpec::structured("pipx", ["install", pkg]),
+        "pip" => ExecSpec::structured("python3", ["-m", "pip", "install", pkg]),
+        "pyenv" => ExecSpec::structured("pyenv", ["install", "-s", pkg]),
+        "fnm" => ExecSpec::structured("fnm", ["install", pkg]),
+        "volta" => ExecSpec::structured("volta", ["install", pkg]),
+        "mise" => ExecSpec::structured("mise", ["use", "--global", pkg]),
+        "npm-global" => ExecSpec::structured("npm", ["install", "-g", pkg]),
+        "pnpm-global" => ExecSpec::structured("pnpm", ["add", "-g", pkg]),
+        "yarn-global" => ExecSpec::structured("yarn", ["global", "add", pkg]),
+        "bun-global" => ExecSpec::structured("bun", ["add", "-g", pkg]),
+        "cargo" => ExecSpec::structured("cargo", ["install", pkg]),
+        "go-bin" => ExecSpec::structured("go", ["install", pkg]),
+        "vscode" => ExecSpec::structured("code", ["--install-extension", pkg]),
+        "cursor" => ExecSpec::structured("cursor", ["--install-extension", pkg]),
+        "windsurf" => ExecSpec::structured("windsurf", ["--install-extension", pkg]),
+        "custom" => ExecSpec::shell(pkg),
+        other => ExecSpec::structured(other, ["install", pkg]),
     }
 }
 
-/// Candidate providers offered in TUI/CLI when manually mapping an item for a target OS.
+pub fn build_install_command(provider: &str, pkg: &str) -> String {
+    build_exec_spec(provider, pkg).display_command()
+}
+
 pub fn suggested_providers_for_os(target_os: TargetOs) -> &'static [&'static str] {
     match target_os {
         TargetOs::Windows => &[
@@ -369,8 +379,6 @@ pub fn suggested_providers_for_os(target_os: TargetOs) -> &'static [&'static str
     }
 }
 
-/// Queries the local host's native package manager for candidate packages matching `query`.
-/// Returns `(provider, package_name)` pairs (up to 6 results).
 pub fn search_local_candidates(query: &str) -> Vec<(String, String)> {
     let mut results = Vec::new();
     let q = query.trim();
@@ -496,12 +504,12 @@ impl PackageTranslator for CanonicalRegistry {
     ) -> PlanStep {
         let step_id = format!("{}:{}", item.provider, item.name);
 
-        // 0. Explicit per-item user override takes highest priority!
+        // 0. Explicit per-item user override takes highest priority
         if let Some(ov) = item.target_overrides.get(&target_os) {
             return build_override_step(item, ov, &step_id);
         }
 
-        // 1. OS incompatibility filter (e.g. pywin32, pyobjc, fsevents, cocoapods, mas)
+        // 1. OS incompatibility filter
         if let Some(reason) =
             os_filters::check_os_incompatibility(&item.provider, &item.name, target_os)
         {
@@ -514,18 +522,18 @@ impl PackageTranslator for CanonicalRegistry {
                 canonical_id: item.canonical_id.clone(),
                 target_provider: None,
                 target_package: None,
-                command: None,
+                exec: None,
                 action: StepAction::SkipIncompatible,
                 reason: reason.to_string(),
             };
         }
 
-        // 2. Language-level cross-platform ecosystems (Python, Node, Cargo, Go, IDE)
+        // 2. Language-level cross-platform ecosystems
         if let Some(step) = translate_language_or_ide(item, target_os, prefer_modern, &step_id) {
             return step;
         }
 
-        // 3. System packages: try Canonical Registry (embedded + user custom registry)
+        // 3. System packages: Canonical Registry
         let canonical = item
             .canonical_id
             .as_deref()
@@ -533,7 +541,7 @@ impl PackageTranslator for CanonicalRegistry {
             .or_else(|| self.lookup(&item.name));
 
         if let Some(pkg) = canonical {
-            if let Some((t_prov, t_pkg, cmd)) =
+            if let Some((t_prov, t_pkg, exec)) =
                 self.resolve_for_target(pkg, target_os, linux_distro, prefer_modern)
             {
                 let cross_note = if source_os != target_os {
@@ -553,7 +561,7 @@ impl PackageTranslator for CanonicalRegistry {
                     canonical_id: Some(pkg.id.clone()),
                     target_provider: Some(t_prov),
                     target_package: Some(t_pkg),
-                    command: Some(cmd),
+                    exec: Some(exec),
                     action: StepAction::Install,
                     reason: cross_note,
                 };
@@ -562,7 +570,7 @@ impl PackageTranslator for CanonicalRegistry {
 
         // 4. Same-OS fallback for unmapped system packages
         if source_os == target_os {
-            if let Some(cmd) = same_os_install_command(&item.provider, &item.name) {
+            if let Some(exec) = same_os_exec_spec(&item.provider, &item.name) {
                 return PlanStep {
                     id: step_id,
                     stage: item.category.dag_stage(),
@@ -572,7 +580,7 @@ impl PackageTranslator for CanonicalRegistry {
                     canonical_id: item.canonical_id.clone(),
                     target_provider: Some(item.provider.clone()),
                     target_package: Some(item.name.clone()),
-                    command: Some(cmd),
+                    exec: Some(exec),
                     action: StepAction::Install,
                     reason: format!("同系统原样还原 ({})", item.provider),
                 };
@@ -589,7 +597,7 @@ impl PackageTranslator for CanonicalRegistry {
             canonical_id: item.canonical_id.clone(),
             target_provider: None,
             target_package: None,
-            command: None,
+            exec: None,
             action: StepAction::NeedsManualReview,
             reason: format!(
                 "跨系统 ({source_os} -> {target_os}) 未命中映射库（可在 TUI 按 e 指定映射，或运行 `move resolve`）"
@@ -599,10 +607,10 @@ impl PackageTranslator for CanonicalRegistry {
 }
 
 fn build_override_step(item: &PackageItem, ov: &TargetOverride, step_id: &str) -> PlanStep {
-    let cmd = ov
-        .command
-        .clone()
-        .unwrap_or_else(|| build_install_command(&ov.provider, &ov.package));
+    let exec = match &ov.command {
+        Some(c) => ExecSpec::shell(c.clone()),
+        None => build_exec_spec(&ov.provider, &ov.package),
+    };
     PlanStep {
         id: step_id.to_string(),
         stage: item.category.dag_stage(),
@@ -612,7 +620,7 @@ fn build_override_step(item: &PackageItem, ov: &TargetOverride, step_id: &str) -
         canonical_id: item.canonical_id.clone(),
         target_provider: Some(ov.provider.clone()),
         target_package: Some(ov.package.clone()),
-        command: Some(cmd),
+        exec: Some(exec),
         action: StepAction::Install,
         reason: format!("用户手动映射 ({}:{})", ov.provider, ov.package),
     }
@@ -624,38 +632,38 @@ fn translate_language_or_ide(
     prefer_modern: bool,
     step_id: &str,
 ) -> Option<PlanStep> {
-    let (target_provider, cmd, reason) = match item.provider.as_str() {
+    let (target_provider, exec, reason) = match item.provider.as_str() {
         "pyenv" | "uv-python" => {
             if prefer_modern || item.provider == "uv-python" || target_os == TargetOs::Windows {
                 (
                     "uv-python",
-                    format!("uv python install {}", item.name),
+                    build_exec_spec("uv-python", &item.name),
                     "通过 uv 安装 Python 运行时".to_string(),
                 )
             } else {
                 (
                     "pyenv",
-                    format!("pyenv install -s {}", item.name),
+                    build_exec_spec("pyenv", &item.name),
                     "通过 pyenv 安装 Python 运行时".to_string(),
                 )
             }
         }
         "uv-tool" => (
             "uv-tool",
-            format!("uv tool install {}", item.name),
+            build_exec_spec("uv-tool", &item.name),
             "通过 uv tool 安装 Python CLI".to_string(),
         ),
         "pipx" => {
             if prefer_modern {
                 (
                     "uv-tool",
-                    format!("uv tool install {}", item.name),
+                    build_exec_spec("uv-tool", &item.name),
                     "现代化升级: pipx -> uv tool".to_string(),
                 )
             } else {
                 (
                     "pipx",
-                    format!("pipx install {}", item.name),
+                    build_exec_spec("pipx", &item.name),
                     "通过 pipx 隔离安装 Python CLI".to_string(),
                 )
             }
@@ -668,67 +676,83 @@ fn translate_language_or_ide(
             if prefer_modern {
                 (
                     "uv-pip",
-                    format!("uv pip install --system {pkg_spec}"),
+                    build_exec_spec("uv-pip", &pkg_spec),
                     "基于依赖图去噪后的顶层 Python 包 (uv)".to_string(),
                 )
             } else {
+                let python_bin = if target_os == TargetOs::Windows {
+                    "python"
+                } else {
+                    "python3"
+                };
                 (
                     "pip",
-                    format!("python3 -m pip install {pkg_spec}"),
+                    ExecSpec::structured(python_bin, ["-m", "pip", "install", &pkg_spec]),
                     "基于依赖图去噪后的顶层 Python 包 (pip)".to_string(),
                 )
             }
+        }
+        "mise" => {
+            let spec = match &item.version {
+                Some(v) if !v.is_empty() => format!("{}@{v}", item.name),
+                _ => item.name.clone(),
+            };
+            (
+                "mise",
+                build_exec_spec("mise", &spec),
+                "通过 mise 安装多语言运行时".to_string(),
+            )
         }
         "nvm" | "fnm" | "volta-node" | "mise-node" => {
             if prefer_modern {
                 (
                     "fnm",
-                    format!("fnm install {}", item.name),
+                    build_exec_spec("fnm", &item.name),
                     "现代化升级: 使用 fnm 安装 Node 版本".to_string(),
                 )
             } else if item.provider == "fnm" {
                 (
                     "fnm",
-                    format!("fnm install {}", item.name),
+                    build_exec_spec("fnm", &item.name),
                     "通过 fnm 安装 Node 版本".to_string(),
                 )
             } else if item.provider == "volta-node" {
                 (
                     "volta",
-                    format!("volta install node@{}", item.name),
+                    build_exec_spec("volta", &format!("node@{}", item.name)),
                     "通过 volta 安装 Node 版本".to_string(),
                 )
             } else {
                 (
                     "fnm",
-                    format!("fnm install {}", item.name),
+                    build_exec_spec("fnm", &item.name),
                     "跨平台安装 Node 版本 (nvm -> fnm 兼容)".to_string(),
                 )
             }
         }
         "npm-global" => (
             "npm-global",
-            format!("npm install -g {}", item.name),
+            build_exec_spec("npm-global", &item.name),
             "安装全局 npm 包".to_string(),
         ),
         "pnpm-global" => (
             "pnpm-global",
-            format!("pnpm add -g {}", item.name),
+            build_exec_spec("pnpm-global", &item.name),
             "安装全局 pnpm 包".to_string(),
         ),
         "yarn-global" => (
             "yarn-global",
-            format!("yarn global add {}", item.name),
+            build_exec_spec("yarn-global", &item.name),
             "安装全局 yarn 包".to_string(),
         ),
         "bun-global" => (
             "bun-global",
-            format!("bun add -g {}", item.name),
+            build_exec_spec("bun-global", &item.name),
             "安装全局 bun 包".to_string(),
         ),
         "cargo" => (
             "cargo",
-            format!("cargo install {}", item.name),
+            build_exec_spec("cargo", &item.name),
             "通过 cargo 安装 Rust CLI 工具".to_string(),
         ),
         "go-bin" => {
@@ -739,23 +763,23 @@ fn translate_language_or_ide(
                 .unwrap_or_else(|| item.name.clone());
             (
                 "go-bin",
-                format!("go install {spec}@latest"),
+                build_exec_spec("go-bin", &format!("{spec}@latest")),
                 "通过 go install 重建 Go 工具".to_string(),
             )
         }
         "vscode" => (
             "vscode",
-            format!("code --install-extension {}", item.name),
+            build_exec_spec("vscode", &item.name),
             "安装 VS Code 插件".to_string(),
         ),
         "cursor" => (
             "cursor",
-            format!("cursor --install-extension {}", item.name),
+            build_exec_spec("cursor", &item.name),
             "安装 Cursor 插件".to_string(),
         ),
         "windsurf" => (
             "windsurf",
-            format!("windsurf --install-extension {}", item.name),
+            build_exec_spec("windsurf", &item.name),
             "安装 Windsurf 插件".to_string(),
         ),
         _ => return None,
@@ -770,16 +794,16 @@ fn translate_language_or_ide(
         canonical_id: item.canonical_id.clone(),
         target_provider: Some(target_provider.to_string()),
         target_package: Some(item.name.clone()),
-        command: Some(cmd),
+        exec: Some(exec),
         action: StepAction::Install,
         reason,
     })
 }
 
-fn same_os_install_command(provider: &str, name: &str) -> Option<String> {
+fn same_os_exec_spec(provider: &str, name: &str) -> Option<ExecSpec> {
     match provider {
         "brew" | "brew-cask" | "winget" | "scoop" | "apt" | "dnf" | "pacman" => {
-            Some(build_install_command(provider, name))
+            Some(build_exec_spec(provider, name))
         }
         _ => None,
     }
@@ -789,7 +813,23 @@ fn same_os_install_command(provider: &str, name: &str) -> Option<String> {
 mod tests {
     use super::*;
     use move_core::manifest::ItemCategory;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
+
+    #[test]
+    fn embedded_registry_has_unique_valid_ids() {
+        let pkgs = CanonicalRegistry::parse_toml_packages(EMBEDDED_REGISTRY_TOML)
+            .expect("packages.toml must parse cleanly");
+        let mut seen = HashSet::new();
+        for p in &pkgs {
+            assert!(!p.id.trim().is_empty(), "package id cannot be empty");
+            assert!(
+                seen.insert(p.id.to_ascii_lowercase()),
+                "duplicate canonical id in registry/packages.toml: {}",
+                p.id
+            );
+        }
+        assert!(pkgs.len() >= 100, "expected >= 100 canonical packages");
+    }
 
     #[test]
     fn maps_brew_ripgrep_to_windows_winget() {

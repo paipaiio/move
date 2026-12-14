@@ -1,5 +1,5 @@
-use crate::planner::{MigrationPlan, StepAction};
-use crate::runner::run_shell_command;
+use crate::planner::{ExecSpec, MigrationPlan, StepAction};
+use crate::runner::{run_shell_command, run_structured};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use std::path::Path;
 #[serde(rename_all = "lowercase")]
 pub enum StepStatus {
     Pending,
+    Running,
     Succeeded,
     Failed,
     Skipped,
@@ -65,22 +66,28 @@ pub struct ExecutionSummary {
     pub succeeded: usize,
     pub failed: usize,
     pub skipped: usize,
+    pub already_installed: usize,
     pub resumed_skipped: usize,
     pub failures: Vec<(String, String)>,
+}
+
+pub struct ExecuteOptions {
+    pub dry_run: bool,
+    pub resume: bool,
+    pub verbose: bool,
 }
 
 pub fn execute_plan<F>(
     plan: &MigrationPlan,
     manifest_path: &str,
     state_path: &Path,
-    dry_run: bool,
-    resume: bool,
+    opts: ExecuteOptions,
     mut on_progress: F,
 ) -> Result<ExecutionSummary>
 where
     F: FnMut(usize, usize, &str, StepStatus, Option<&str>),
 {
-    let mut state = if resume && state_path.exists() {
+    let mut state = if opts.resume && state_path.exists() {
         RestoreState::load(state_path)?
     } else {
         RestoreState::new(manifest_path)
@@ -90,8 +97,7 @@ where
     let total = plan.steps.len();
 
     for (idx, step) in plan.steps.iter().enumerate() {
-        // Resume support: skip already succeeded steps.
-        if resume {
+        if opts.resume {
             if let Some(prev) = state.records.get(&step.id) {
                 if prev.status == StepStatus::Succeeded {
                     summary.resumed_skipped += 1;
@@ -107,6 +113,18 @@ where
             }
         }
 
+        if step.action == StepAction::AlreadyInstalled {
+            summary.already_installed += 1;
+            on_progress(
+                idx + 1,
+                total,
+                &step.source_name,
+                StepStatus::Skipped,
+                Some("本机已安装，自动跳过"),
+            );
+            continue;
+        }
+
         if step.action != StepAction::Install {
             summary.skipped += 1;
             state.records.insert(
@@ -114,7 +132,7 @@ where
                 StepRecord {
                     id: step.id.clone(),
                     status: StepStatus::Skipped,
-                    command: step.command.clone(),
+                    command: step.command_preview(),
                     error: Some(step.reason.clone()),
                     updated_at: Utc::now(),
                 },
@@ -129,24 +147,38 @@ where
             continue;
         }
 
-        let Some(cmd) = step.command.as_deref() else {
+        let Some(exec) = &step.exec else {
             summary.skipped += 1;
             continue;
         };
+        let cmd_display = exec.display_command();
 
-        if dry_run {
+        if opts.dry_run {
             summary.succeeded += 1;
             on_progress(
                 idx + 1,
                 total,
                 &step.source_name,
                 StepStatus::Succeeded,
-                Some(&format!("[DRY-RUN] {cmd}")),
+                Some(&format!("[DRY-RUN] {cmd_display}")),
             );
             continue;
         }
 
-        match run_shell_command(cmd) {
+        on_progress(
+            idx + 1,
+            total,
+            &step.source_name,
+            StepStatus::Running,
+            Some(&cmd_display),
+        );
+
+        let result = match exec {
+            ExecSpec::Structured { program, args } => run_structured(program, args, opts.verbose),
+            ExecSpec::Shell { command } => run_shell_command(command, opts.verbose),
+        };
+
+        match result {
             Ok(res) if res.success => {
                 summary.succeeded += 1;
                 state.records.insert(
@@ -154,7 +186,7 @@ where
                     StepRecord {
                         id: step.id.clone(),
                         status: StepStatus::Succeeded,
-                        command: Some(cmd.to_string()),
+                        command: Some(cmd_display),
                         error: None,
                         updated_at: Utc::now(),
                     },
@@ -173,6 +205,7 @@ where
                     .lines()
                     .rev()
                     .find(|l| !l.trim().is_empty())
+                    .or_else(|| res.stdout.lines().rev().find(|l| !l.trim().is_empty()))
                     .unwrap_or("command exited with non-zero status")
                     .to_string();
                 summary.failed += 1;
@@ -184,7 +217,7 @@ where
                     StepRecord {
                         id: step.id.clone(),
                         status: StepStatus::Failed,
-                        command: Some(cmd.to_string()),
+                        command: Some(cmd_display),
                         error: Some(err_msg.clone()),
                         updated_at: Utc::now(),
                     },
@@ -208,7 +241,7 @@ where
                     StepRecord {
                         id: step.id.clone(),
                         status: StepStatus::Failed,
-                        command: Some(cmd.to_string()),
+                        command: Some(cmd_display),
                         error: Some(err_msg.clone()),
                         updated_at: Utc::now(),
                     },
@@ -224,7 +257,7 @@ where
         }
 
         state.updated_at = Utc::now();
-        if !dry_run {
+        if !opts.dry_run {
             let _ = state.save(state_path);
         }
     }

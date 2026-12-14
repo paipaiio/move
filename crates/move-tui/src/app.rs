@@ -10,7 +10,9 @@ use crossterm::terminal::{
 use move_core::manifest::{ItemCategory, MoveManifest, TargetOverride};
 use move_core::planner::{PackageTranslator, StepAction};
 use move_core::platform::{LinuxDistro, TargetOs};
-use move_registry::{build_install_command, suggested_providers_for_os, CanonicalRegistry};
+use move_registry::{
+    build_install_command, search_local_candidates, suggested_providers_for_os, CanonicalRegistry,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -67,6 +69,8 @@ struct MappingModal {
     provider_idx: usize,
     input: String,
     save_to_user_registry: bool,
+    candidates: Vec<(String, String)>,
+    search_hint: Option<String>,
 }
 
 struct TuiState<'a> {
@@ -76,11 +80,13 @@ struct TuiState<'a> {
     cat_state: ListState,
     table_state: TableState,
     preview_target_os: TargetOs,
+    preview_linux_distro: LinuxDistro,
     prefer_modern: bool,
     only_manual_review: bool,
+    search_active: bool,
+    search_query: String,
     modal: Option<MappingModal>,
     status_msg: String,
-    // Cached layout rects for mouse interaction
     header_area: Rect,
     left_area: Rect,
     middle_area: Rect,
@@ -109,12 +115,13 @@ impl<'a> TuiState<'a> {
             cat_state,
             table_state,
             preview_target_os,
+            preview_linux_distro: LinuxDistro::DebianUbuntu,
             prefer_modern: false,
             only_manual_review: false,
+            search_active: false,
+            search_query: String::new(),
             modal: None,
-            status_msg:
-                "就绪：↑↓ 移动，←→/Tab/鼠标右键 切换区域，点击顶部平台标签或按 t 切换目标系统"
-                    .into(),
+            status_msg: "就绪：↑↓ 移动，←→/Tab/右键 切区，/ 搜索，t 或点顶栏切平台".into(),
             header_area: Rect::default(),
             left_area: Rect::default(),
             middle_area: Rect::default(),
@@ -136,8 +143,17 @@ impl<'a> TuiState<'a> {
         };
     }
 
+    fn linux_distro_label(&self) -> &'static str {
+        match self.preview_linux_distro {
+            LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => "debian/apt",
+            LinuxDistro::FedoraRhel => "fedora/dnf",
+            LinuxDistro::Arch => "arch/pacman",
+        }
+    }
+
     fn filtered_indices(&self) -> Vec<usize> {
         let filter = self.current_filter();
+        let query = self.search_query.trim().to_ascii_lowercase();
         self.manifest
             .items
             .iter()
@@ -150,12 +166,19 @@ impl<'a> TuiState<'a> {
                 if !cat_ok {
                     return false;
                 }
+                if !query.is_empty() {
+                    let hay_name = item.name.to_ascii_lowercase();
+                    let hay_prov = item.provider.to_ascii_lowercase();
+                    if !hay_name.contains(&query) && !hay_prov.contains(&query) {
+                        return false;
+                    }
+                }
                 if self.only_manual_review {
                     let step = self.registry.translate(
                         item,
                         self.manifest.source.os,
                         self.preview_target_os,
-                        Some(LinuxDistro::DebianUbuntu),
+                        Some(self.preview_linux_distro),
                         self.prefer_modern,
                     );
                     step.action == StepAction::NeedsManualReview
@@ -196,7 +219,7 @@ impl<'a> TuiState<'a> {
                         item,
                         self.manifest.source.os,
                         self.preview_target_os,
-                        Some(LinuxDistro::DebianUbuntu),
+                        Some(self.preview_linux_distro),
                         self.prefer_modern,
                     )
                     .action
@@ -271,9 +294,32 @@ impl<'a> TuiState<'a> {
             TargetOs::Linux => TargetOs::Macos,
         };
         self.clamp_item_selection();
+        let extra = if self.preview_target_os == TargetOs::Linux {
+            format!(" ({}, 按 d 切换发行版)", self.linux_distro_label())
+        } else {
+            String::new()
+        };
         self.status_msg = format!(
-            "已切换目标平台 -> {}（当前待手动映射: {} 项）",
+            "已切换目标平台 -> {}{extra}（待手动映射: {} 项）",
             self.preview_target_os,
+            self.manual_review_count()
+        );
+    }
+
+    fn cycle_linux_distro(&mut self) {
+        if self.preview_target_os != TargetOs::Linux {
+            self.preview_target_os = TargetOs::Linux;
+        } else {
+            self.preview_linux_distro = match self.preview_linux_distro {
+                LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => LinuxDistro::FedoraRhel,
+                LinuxDistro::FedoraRhel => LinuxDistro::Arch,
+                LinuxDistro::Arch => LinuxDistro::DebianUbuntu,
+            };
+        }
+        self.clamp_item_selection();
+        self.status_msg = format!(
+            "Linux 发行版预览已切换 -> {}（待手动映射: {} 项）",
+            self.linux_distro_label(),
             self.manual_review_count()
         );
     }
@@ -307,7 +353,35 @@ impl<'a> TuiState<'a> {
             provider_idx,
             input,
             save_to_user_registry: true,
+            candidates: Vec::new(),
+            search_hint: None,
         });
+    }
+
+    fn search_candidates_in_modal(&mut self) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        if modal.target_os != TargetOs::current() {
+            modal.search_hint = Some(format!(
+                "当前本机是 {}，本地搜包仅在目标系统为本机时可用（异机请直接输入包名或在新机运行 `move resolve`）",
+                TargetOs::current()
+            ));
+            return;
+        }
+        let query = modal.input.trim().to_string();
+        let found = search_local_candidates(&query);
+        if found.is_empty() {
+            modal.search_hint = Some(format!("未在本机包管理器中搜到 '{query}' 的候选包"));
+            modal.candidates.clear();
+        } else {
+            modal.search_hint = Some(format!(
+                "找到 {} 个候选，按数字 1-{} 直接填入",
+                found.len(),
+                found.len()
+            ));
+            modal.candidates = found;
+        }
     }
 
     fn confirm_modal(&mut self) {
@@ -387,6 +461,8 @@ fn event_loop(
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 if state.modal.is_some() {
                     handle_modal_key(state, key);
+                } else if state.search_active {
+                    handle_search_key(state, key);
                 } else if let Some(outcome) = handle_main_key(state, key) {
                     return Ok(outcome);
                 }
@@ -399,10 +475,62 @@ fn event_loop(
     }
 }
 
+fn handle_search_key(state: &mut TuiState<'_>, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc => {
+            state.search_active = false;
+            state.search_query.clear();
+            state.clamp_item_selection();
+            state.status_msg = "已清空搜索过滤".into();
+        }
+        KeyCode::Enter => {
+            state.search_active = false;
+            state.active_pane = ActivePane::Items;
+            state.clamp_item_selection();
+            if state.search_query.trim().is_empty() {
+                state.status_msg = "搜索已清空".into();
+            } else {
+                state.status_msg = format!(
+                    "已锁定搜索 '{}'（按 / 修改，按 Esc 清除）",
+                    state.search_query
+                );
+            }
+        }
+        KeyCode::Backspace => {
+            state.search_query.pop();
+            state.clamp_item_selection();
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.search_query.clear();
+            state.clamp_item_selection();
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.search_query.push(c);
+            state.clamp_item_selection();
+        }
+        _ => {}
+    }
+}
+
 fn handle_main_key(state: &mut TuiState<'_>, key: KeyEvent) -> Option<TuiOutcome> {
     match key.code {
-        KeyCode::Char('q') | KeyCode::Esc => return Some(TuiOutcome::Cancel),
+        KeyCode::Esc => {
+            if !state.search_query.is_empty() {
+                state.search_query.clear();
+                state.clamp_item_selection();
+                state.status_msg = "已清除搜索过滤".into();
+                return None;
+            }
+            return Some(TuiOutcome::Cancel);
+        }
+        KeyCode::Char('q') => return Some(TuiOutcome::Cancel),
         KeyCode::Char('s') => return Some(TuiOutcome::Save),
+
+        KeyCode::Char('/') => {
+            state.search_active = true;
+            state.active_pane = ActivePane::Items;
+            state.status_msg = "搜索模式：输入包名或来源关键字，Enter 确认，Esc 清空".into();
+        }
 
         // Horizontal keys / Tab switch focus between Left Categories and Middle Items
         KeyCode::Left | KeyCode::Char('h') => {
@@ -448,7 +576,7 @@ fn handle_main_key(state: &mut TuiState<'_>, key: KeyEvent) -> Option<TuiOutcome
                         &state.manifest.items[real_idx],
                         state.manifest.source.os,
                         state.preview_target_os,
-                        Some(LinuxDistro::DebianUbuntu),
+                        Some(state.preview_linux_distro),
                         state.prefer_modern,
                     );
                     if step.action == StepAction::NeedsManualReview {
@@ -480,6 +608,7 @@ fn handle_main_key(state: &mut TuiState<'_>, key: KeyEvent) -> Option<TuiOutcome
         KeyCode::Char('a') => state.set_all_in_view(true),
         KeyCode::Char('n') => state.set_all_in_view(false),
         KeyCode::Char('t') => state.cycle_target_os(),
+        KeyCode::Char('d') => state.cycle_linux_distro(),
         KeyCode::Char('m') => {
             state.prefer_modern = !state.prefer_modern;
             state.status_msg = if state.prefer_modern {
@@ -521,7 +650,6 @@ fn handle_mouse(state: &mut TuiState<'_>, mouse: MouseEvent) {
                 }
             } else if in_mid {
                 state.active_pane = ActivePane::Items;
-                // Account for 1 border line + 1 table header line (+1 bottom margin)
                 let table_data_y = state.middle_area.y + 2;
                 if row >= table_data_y {
                     let inner_row = (row - table_data_y) as usize;
@@ -586,6 +714,9 @@ fn handle_modal_key(state: &mut TuiState<'_>, key: KeyEvent) {
                 m.input.pop();
             }
         }
+        KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.search_candidates_in_modal();
+        }
         KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             if let Some(m) = state.modal.as_mut() {
                 m.save_to_user_registry = !m.save_to_user_registry;
@@ -613,6 +744,25 @@ fn handle_modal_key(state: &mut TuiState<'_>, key: KeyEvent) {
                 m.input.clear();
             }
         }
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && ('1'..='6').contains(&c)
+                && state
+                    .modal
+                    .as_ref()
+                    .is_some_and(|m| !m.candidates.is_empty()) =>
+        {
+            if let Some(m) = state.modal.as_mut() {
+                let idx = (c as u8 - b'1') as usize;
+                if let Some((prov, pkg)) = m.candidates.get(idx).cloned() {
+                    if let Some(p_idx) = m.providers.iter().position(|p| p == &prov) {
+                        m.provider_idx = p_idx;
+                    }
+                    m.input = pkg;
+                    m.search_hint = Some(format!("已填入候选 #{}: {prov}", idx + 1));
+                }
+            }
+        }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             if let Some(m) = state.modal.as_mut() {
                 m.input.push(c);
@@ -633,7 +783,6 @@ fn draw_ui(f: &mut Frame, state: &mut TuiState<'_>) {
     let wide = f.area().width >= 110;
 
     if wide {
-        // Responsive 3-column layout: Categories (20%) | Package Table (48%) | Live Inspector (32%)
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -665,7 +814,6 @@ fn draw_ui(f: &mut Frame, state: &mut TuiState<'_>) {
         draw_status_line(f, rows[2], state);
         draw_keybar(f, rows[3]);
     } else {
-        // Compact 2-column + bottom preview layout for narrow terminals
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -705,6 +853,12 @@ fn draw_header(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
     let total = state.manifest.items.len();
     let review_cnt = state.manual_review_count();
 
+    let target_label = if state.preview_target_os == TargetOs::Linux {
+        format!(" linux ({}) [t/d/点击] ", state.linux_distro_label())
+    } else {
+        format!(" {} [t/点击切换] ", state.preview_target_os)
+    };
+
     let mut spans = vec![
         Span::styled(
             " Move ",
@@ -718,7 +872,7 @@ fn draw_header(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
             state.manifest.source.os, state.manifest.source.arch
         )),
         Span::styled(
-            format!(" {} [t/点击切换] ", state.preview_target_os),
+            target_label,
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Yellow)
@@ -753,6 +907,13 @@ fn draw_header(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
         spans.push(Span::styled(
             " 现代工具链 ",
             Style::default().fg(Color::Black).bg(Color::Green),
+        ));
+    }
+    if !state.search_query.is_empty() && !state.search_active {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            format!(" 搜索: {} ", state.search_query),
+            Style::default().fg(Color::Black).bg(Color::Cyan),
         ));
     }
 
@@ -832,7 +993,7 @@ fn draw_items_table(f: &mut Frame, area: Rect, state: &mut TuiState<'_>) {
                 item,
                 state.manifest.source.os,
                 state.preview_target_os,
-                Some(LinuxDistro::DebianUbuntu),
+                Some(state.preview_linux_distro),
                 state.prefer_modern,
             );
 
@@ -857,7 +1018,7 @@ fn draw_items_table(f: &mut Frame, area: Rect, state: &mut TuiState<'_>) {
                 Cell::from(item.provider.as_str()).style(Style::default().fg(Color::Magenta));
 
             let target_cell = match step.action {
-                StepAction::Install => {
+                StepAction::Install | StepAction::AlreadyInstalled => {
                     let tp = step.target_provider.as_deref().unwrap_or("?");
                     let tpkg = step.target_package.as_deref().unwrap_or(&item.name);
                     let star = if item.target_overrides.contains_key(&state.preview_target_os) {
@@ -927,7 +1088,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
             item,
             state.manifest.source.os,
             state.preview_target_os,
-            Some(LinuxDistro::DebianUbuntu),
+            Some(state.preview_linux_distro),
             state.prefer_modern,
         );
 
@@ -972,7 +1133,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
                 item,
                 state.manifest.source.os,
                 os,
-                Some(LinuxDistro::DebianUbuntu),
+                Some(state.preview_linux_distro),
                 state.prefer_modern,
             );
             let marker = if os == state.preview_target_os {
@@ -981,7 +1142,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
                 "  "
             };
             let (summary, color) = match step.action {
-                StepAction::Install => {
+                StepAction::Install | StepAction::AlreadyInstalled => {
                     let tp = step.target_provider.as_deref().unwrap_or("?");
                     let tpkg = step.target_package.as_deref().unwrap_or(&item.name);
                     (format!("{tp}:{tpkg}"), Color::Green)
@@ -1011,8 +1172,8 @@ fn draw_inspector(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ));
-        if let Some(cmd) = &active_step.command {
-            out.push(Line::styled(cmd.clone(), Style::default().fg(Color::Cyan)));
+        if let Some(cmd) = active_step.command_preview() {
+            out.push(Line::styled(cmd, Style::default().fg(Color::Cyan)));
         } else {
             out.push(Line::styled(
                 "暂无自动安装命令（按 e 指定目标包名，或按空格跳过迁移）",
@@ -1037,7 +1198,9 @@ fn draw_inspector(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
 
         out
     } else {
-        vec![Line::raw("当前视图无匹配项目（可按 f 退出筛选）。")]
+        vec![Line::raw(
+            "当前视图无匹配项目（可按 f 退出筛选或按 Esc 清除搜索）。",
+        )]
     };
 
     let inspector = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
@@ -1050,14 +1213,37 @@ fn draw_inspector(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
 }
 
 fn draw_status_line(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
-    let line = Line::from(vec![
-        Span::styled(
-            " 状态 ",
-            Style::default().fg(Color::Black).bg(Color::DarkGray),
-        ),
-        Span::raw(" "),
-        Span::styled(state.status_msg.as_str(), Style::default().fg(Color::Gray)),
-    ]);
+    let line = if state.search_active {
+        Line::from(vec![
+            Span::styled(
+                " / 搜索 ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("{}_", state.search_query),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "   (Enter 锁定 | Esc 清空退出)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                " 状态 ",
+                Style::default().fg(Color::Black).bg(Color::DarkGray),
+            ),
+            Span::raw(" "),
+            Span::styled(state.status_msg.as_str(), Style::default().fg(Color::Gray)),
+        ])
+    };
     f.render_widget(Paragraph::new(line), area);
 }
 
@@ -1066,21 +1252,23 @@ fn draw_keybar(f: &mut Frame, area: Rect) {
         Span::styled(" ↑↓ ", Style::default().fg(Color::Black).bg(Color::Cyan)),
         Span::raw("移动 "),
         Span::styled(
-            " ←→/Tab/右键 ",
+            " ←→/右键 ",
             Style::default().fg(Color::Black).bg(Color::Cyan),
         ),
         Span::raw("切区 "),
         Span::styled(" 空格 ", Style::default().fg(Color::Black).bg(Color::Cyan)),
         Span::raw("勾选 "),
+        Span::styled(" / ", Style::default().fg(Color::Black).bg(Color::Cyan)),
+        Span::raw("搜索 "),
         Span::styled(
             " t/点顶栏 ",
             Style::default().fg(Color::Black).bg(Color::Yellow),
         ),
         Span::raw("切平台 "),
         Span::styled(" e ", Style::default().fg(Color::Black).bg(Color::Yellow)),
-        Span::raw("手动映射 "),
+        Span::raw("映射 "),
         Span::styled(" f ", Style::default().fg(Color::Black).bg(Color::Magenta)),
-        Span::raw("仅看待映射 "),
+        Span::raw("待映射 "),
         Span::styled(" m ", Style::default().fg(Color::Black).bg(Color::Green)),
         Span::raw("现代链 "),
         Span::styled(" s ", Style::default().fg(Color::Black).bg(Color::Green)),
@@ -1097,7 +1285,16 @@ fn draw_mapping_modal(f: &mut Frame, state: &TuiState<'_>) {
     let provider = &modal.providers[modal.provider_idx];
     let cmd_preview = build_install_command(provider, modal.input.trim());
 
-    let area = centered_rect(72, 14, f.area());
+    let extra_rows = if modal.candidates.is_empty() {
+        if modal.search_hint.is_some() {
+            2
+        } else {
+            0
+        }
+    } else {
+        modal.candidates.len() as u16 + 2
+    };
+    let area = centered_rect(76, 15 + extra_rows, f.area());
     f.render_widget(Clear, area);
 
     let provider_spans: Vec<Span> = modal
@@ -1129,7 +1326,7 @@ fn draw_mapping_modal(f: &mut Frame, state: &TuiState<'_>) {
         )
     };
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::raw("源软件: "),
             Span::styled(
@@ -1168,12 +1365,28 @@ fn draw_mapping_modal(f: &mut Frame, state: &TuiState<'_>) {
         ]),
         Line::raw(""),
         Line::from(vec![remember_badge]),
-        Line::raw(""),
-        Line::from(Span::styled(
-            "Enter 确认保存 | Ctrl+X 不迁此包(跳过) | Ctrl+U 清空输入 | Ctrl+D 清除覆盖 | Esc 取消",
-            Style::default().fg(Color::Yellow),
-        )),
     ];
+
+    if let Some(hint) = &modal.search_hint {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(hint.clone(), Style::default().fg(Color::Cyan)));
+    }
+    for (i, (prov, pkg)) in modal.candidates.iter().enumerate() {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  [{}] ", i + 1),
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::styled(format!("{prov}:"), Style::default().fg(Color::Magenta)),
+            Span::styled(pkg.clone(), Style::default().fg(Color::Green)),
+        ]));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "Enter 保存 | Ctrl+S 本机搜候选 | Ctrl+X 不迁此包 | Ctrl+U 清空 | Ctrl+D 清除覆盖 | Esc 取消",
+        Style::default().fg(Color::Yellow),
+    )));
 
     let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()

@@ -59,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/paipaiio/move/main/install.sh | sh
 irm https://raw.githubusercontent.com/paipaiio/move/main/install.ps1 | iex
 ```
 
-> **Windows 命令提示**：由于 CMD / PowerShell 内置了文件移动命令 `move`，安装脚本会自动同时安装 `move.exe` 和 **`move-env.exe`** 并加入用户 `PATH`。在 Windows 终端中直接使用 `move-env`（或 `move.exe`）即可避免冲突。
+> **Windows 命令提示**：安装脚本会自动把 Move 加入 `PATH`，并安全解除 PowerShell 里 `move -> Move-Item` 的默认别名冲突（`Move-Item` 与 `mv` 照常可用），**装完在当前窗口直接输入 `move` 即可运行**！（传统 CMD 窗口请使用 `move-env` 或 `move.exe`。）
 
 ### 其他安装方式
 
@@ -89,11 +89,13 @@ cargo install --git https://github.com/paipaiio/move move-cli
 # 1. 查看当前机器探测到的包管理器、运行时与编译链
 move doctor
 
-# 2. 扫描最小顶层清单，并打开三栏 TUI 勾选瘦身（顺手扔掉不用的旧工具）
-move scan --tui -o move-manifest.toml
+# 2. 扫描最小顶层清单，并打开三栏 TUI 勾选瘦身
+#    默认保存到 ~/.move/move-manifest.toml，也可以用 -o 指定文件或文件夹路径
+move scan --tui
+move scan --tui -o ~/Desktop/backup     # 传入文件夹会自动存为 ~/Desktop/backup/move-manifest.toml
 
 # 可选：顺便巡检代码目录，换机前高亮提醒未 commit / 未 push 的 Git 仓库
-move scan --tui --workspace ~/Projects -o move-manifest.toml
+move scan --tui --workspace ~/Projects
 ```
 
 生成的 `move-manifest.toml` 是完全人类可读的纯文本 TOML，你可以随时放进 Git 仓库备份，或用 `move review move-manifest.toml` 重新打开 TUI 微调：
@@ -136,14 +138,15 @@ move resolve move-manifest.toml
 ### 第三步：新机分层重建（支持干跑与断点续传）
 
 ```sh
-# 先演练查看所有将执行的命令，不改动系统
-move restore move-manifest.toml --dry-run
+# 先演练查看所有将执行的命令，不改动系统（留空自动读取 ~/.move/move-manifest.toml，也可传入文件或文件夹）
+move restore --dry-run
 
-# 正式重建：按「系统包 -> 运行时 -> 全局语言包 -> IDE 插件」顺序执行
-move restore move-manifest.toml
+# 正式重建：自动跳过本机已安装软件，安装前会打印摘要并要求 [y/N] 确认（加 -y 跳过确认，-v 看实时日志）
+move restore
+move restore D:\backup -v               # 传入文件夹自动识别其中的 move-manifest.toml
 
 # 遇到网络波动或某包失败？修复后断点续跑，自动跳过已成功项
-move restore move-manifest.toml --resume
+move restore --resume
 ```
 
 ---
@@ -177,8 +180,9 @@ move restore move-manifest.toml --resume
 | 上下移动选项 | `↑` / `↓`、`j` / `k` 或 **鼠标滚轮** |
 | 切换焦点区域（左侧分类 ↔ 中间列表） | `←` / `→`、`h` / `l`、`Tab` 或 **鼠标右键** |
 | 勾选 / 取消勾选 | `空格` 或 **鼠标左键点击复选框 / 再次点击行** |
-| 实时切换目标系统（`macos` / `windows` / `linux`） | `t` 或 **鼠标左键点击顶部黄色平台标签** |
-| 打开「手动映射」弹窗（指定包管理器/包名/自定义命令） | `e`（或在待手动映射项上按 `Enter`） |
+| 实时模糊搜索包名 / 来源 | `/`（输入关键字，`Enter` 锁定，`Esc` 清空） |
+| 实时切换目标系统（`macos` / `windows` / `linux`） | `t` 或 **鼠标左键点击顶部黄色平台标签**（Linux 下按 `d` 切发行版） |
+| 打开「手动映射」弹窗（指定包管理器/包名/本机 `Ctrl+S` 搜候选） | `e`（或在待手动映射项上按 `Enter`） |
 | 一键只看待手动映射项（集中清理黄标） | `f` |
 | 切换「现代工具链优先」（`pyenv`/`pipx` → `uv`，`nvm` → `fnm`） | `m` |
 | 当前视图全选 / 全不选 | `a` / `n` |
@@ -207,8 +211,8 @@ move restore move-manifest.toml --resume
 | :--- | :--- | :--- |
 | **系统软件 / CLI** | Homebrew (`brew` / `brew-cask`), WinGet, Scoop, APT, DNF, Pacman | `INSTALL_RECEIPT.json` / `apt-mark showmanual` / `dnf --userinstalled` / `pacman -Qqe` |
 | **Python 生态** | `pip`, `uv tool`, `uv python`, `pipx`, `pyenv`, `conda` / `mamba` | `dist-info/METADATA` 依赖图提取顶层包；Conda 导出 `--from-history` |
-| **Node.js 生态** | `fnm`, `nvm`, `volta`, `npm`, `pnpm`, `bun` | 运行时版本 + `--depth=0` 全局 CLI 包 |
-| **Rust / Go** | `cargo install`, `$GOPATH/bin` | `cargo install --list` + `go version -m` 反查模块路径 |
+| **Node.js 生态** | `fnm`, `nvm`, `volta`, `npm`, `pnpm`, `yarn`, `bun` | 运行时版本 + `--depth=0` 全局 CLI 包 |
+| **多语言 / Rust / Go** | `mise`, `cargo install`, `$GOPATH/bin` | `mise ls` + `cargo install --list` + `go version -m` 反查模块路径 |
 | **IDE & 仓库巡检** | VS Code, Cursor, Windsurf, Git 工作区 | `--list-extensions` + 巡检本地未提交 / 未推送的脏仓库 |
 
 ---
@@ -217,12 +221,12 @@ move restore move-manifest.toml --resume
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `move doctor` | 检测本机 OS/架构、前置编译链（Xcode CLT / MSVC / gcc）与可用 Provider |
-| `move scan [-o FILE] [--tui] [--only a,b] [--workspace DIR]` | 扫描本机最小顶层清单，可选进入 TUI 或巡检 Git 脏仓库 |
-| `move review <MANIFEST>` | 直接用三栏 TUI 打开已有清单进行勾选与手动映射编辑 |
-| `move plan <MANIFEST> [--target-os OS] [--linux-distro D] [--modern]` | 预览目标系统的 Preflight 体检与分层安装命令 |
-| `move resolve <MANIFEST> [--target-os OS]` | 交互式逐个处理「待手动映射」项（同系统自动调用包管理器搜索候选） |
-| `move restore <MANIFEST> [--dry-run] [--resume] [--modern]` | 按 DAG 阶段重建环境，支持演练、错误隔离与断点续传 |
+| `move doctor` | 检测本机 OS/架构、默认 `~/.move/` 路径、前置编译链与可用 Provider |
+| `move scan [-o FILE\|DIR] [--tui] [--only a,b] [--workspace DIR]` | 并行扫描最小顶层清单（默认保存到 `~/.move/move-manifest.toml`，支持传目录） |
+| `move review [MANIFEST\|DIR]` | 用三栏 TUI 打开已有清单（默认 `~/.move/move-manifest.toml`） |
+| `move plan [MANIFEST\|DIR] [--target-os OS] [--linux-distro D] [--modern]` | 预览目标系统的 Preflight 体检与分层安装命令 |
+| `move resolve [MANIFEST\|DIR] [--target-os OS]` | 交互式逐个处理「待手动映射」项（同系统自动搜索候选） |
+| `move restore [MANIFEST\|DIR] [-y] [-v] [--dry-run] [--resume] [--modern]` | 幂等跳过已安装包 + `[y/N]` 确认 + DAG 重建 + 断点续传 |
 | `move map <PKG> [--set provider:pkg]` | 查询或写入跨平台包名映射 |
 
 ---
