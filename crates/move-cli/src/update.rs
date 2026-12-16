@@ -313,8 +313,8 @@ fn replace_executable(current_exe: &Path, new_bin: &Path) -> Result<()> {
         return Ok(());
     }
 
-    // Unix atomic replacement via sibling temp file + rename
-    let staged = parent.join(".move.update.tmp");
+    // Test on the destination filesystem, even when /tmp is mounted noexec.
+    let staged = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
     std::fs::copy(new_bin, &staged)
         .with_context(|| format!("无法写入更新目录 {}（请检查写权限）", parent.display()))?;
 
@@ -325,10 +325,15 @@ fn replace_executable(current_exe: &Path, new_bin: &Path) -> Result<()> {
         std::fs::set_permissions(&staged, perms)?;
     }
 
-    std::fs::rename(&staged, current_exe).with_context(|| {
-        let _ = std::fs::remove_file(&staged);
-        format!("替换可执行文件 {} 失败", current_exe.display())
-    })?;
+    let check = std::process::Command::new(&staged)
+        .arg("--version")
+        .output();
+    if !check.is_ok_and(|output| output.status.success()) {
+        bail!("下载的 Move 无法在当前系统运行，已保留原版本。");
+    }
+    staged
+        .persist(current_exe)
+        .with_context(|| format!("替换可执行文件 {} 失败", current_exe.display()))?;
     Ok(())
 }
 
@@ -397,6 +402,18 @@ pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn incompatible_update_preserves_the_installed_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("move");
+        let new = dir.path().join("new");
+        std::fs::write(&current, "installed").unwrap();
+        std::fs::write(&new, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(replace_executable(&current, &new).is_err());
+        assert_eq!(std::fs::read(&current).unwrap(), b"installed");
+    }
 
     #[test]
     fn parses_tag_from_github_redirect_url() {

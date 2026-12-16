@@ -18,7 +18,7 @@ use move_providers::{all_providers, collect_local_installed_keys, scan_machine};
 use move_registry::{search_local_candidates, CanonicalRegistry};
 use move_tui::{run_scan_tui, TuiOutcome};
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -95,7 +95,7 @@ enum Commands {
         /// 清单文件或文件夹路径（可选，默认 ~/.move/move-manifest.toml）
         manifest: Option<PathBuf>,
 
-        /// 跳过安装前的 [y/N] 二次确认提示
+        /// 跳过安装确认。通过管道或备份文件传入配置时，请加此项并单独恢复对应的自定义命令
         #[arg(short = 'y', long)]
         yes: bool,
 
@@ -140,7 +140,7 @@ enum Commands {
         #[arg(long)]
         check: bool,
 
-        /// 指定更新到某个版本标签（例如 v0.1.4）
+        /// 指定更新到某个版本标签（例如 v0.1.5）
         #[arg(long)]
         version: Option<String>,
 
@@ -834,6 +834,17 @@ fn cmd_restore(
         );
     }
 
+    if !dry_run && custom_count > 0 && !io::stdin().is_terminal() {
+        anyhow::ensure!(
+            yes,
+            "清单含自定义命令。请先用 move plan 核对内容，再用 move restore -y 单独恢复接收配置的命令。"
+        );
+        anyhow::ensure!(
+            to_install == 1 || !has_redirected_input()?,
+            "多项安装不能共用一份输入。请只勾选接收配置的自定义命令，单独恢复。"
+        );
+    }
+
     if !dry_run && !yes {
         println!();
         let question = if resume {
@@ -1037,6 +1048,24 @@ fn print_custom_commands(plan: &MigrationPlan) -> usize {
         println!("  命令内容已隐藏，可在交互式终端运行 `move plan` 查看。");
     }
     commands.len()
+}
+
+// Batch jobs can run several commands with no input (/dev/null). Never read
+// from an open pipe to test for data, as its writer may be waiting for us.
+#[cfg(unix)]
+fn has_redirected_input() -> io::Result<bool> {
+    use std::os::{fd::AsFd, unix::fs::FileTypeExt};
+    let input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    Ok(!input.metadata()?.file_type().is_char_device())
+}
+
+#[cfg(windows)]
+fn has_redirected_input() -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR};
+    let stdin = io::stdin();
+    // SAFETY: GetFileType only inspects the borrowed handle. NUL is a character device.
+    Ok(unsafe { GetFileType(stdin.as_raw_handle()) } != FILE_TYPE_CHAR)
 }
 
 fn confirm_prompt(question: &str) -> Result<bool> {

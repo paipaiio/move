@@ -21,7 +21,15 @@ fn install_root(home: &Path) -> PathBuf {
     config
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| s.parse::<toml::Table>().ok())
-        .and_then(|t| t.get("install")?.get("root")?.as_str().map(PathBuf::from))
+        .and_then(|t| {
+            let root = t.get("install")?.get("root")?.as_str()?;
+            // Cargo resolves "./tools" from the parent of CARGO_HOME, but "tools" from cwd.
+            Some(if root.contains(std::path::is_separator) {
+                home.parent().unwrap_or(home).join(root)
+            } else {
+                PathBuf::from(root)
+            })
+        })
         .unwrap_or_else(|| home.to_owned())
 }
 
@@ -81,7 +89,7 @@ impl Provider for CargoGlobalProvider {
         let root = env_path("CARGO_INSTALL_ROOT").or_else(|| {
             let home =
                 env_path("CARGO_HOME").or_else(|| dirs::home_dir().map(|h| h.join(".cargo")))?;
-            Some(install_root(&home))
+            Some(install_root(&std::path::absolute(home).ok()?))
         });
         match root {
             Some(path) => installed(&path),

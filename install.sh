@@ -112,7 +112,8 @@ main() {
 
     confirm_install
 
-    tmp_dir="$(mktemp -d)"
+    mkdir -p "$INSTALL_DIR"
+    tmp_dir="$(mktemp -d "$INSTALL_DIR/.move-install.XXXXXXXX")"
     trap 'rm -rf "$tmp_dir"' EXIT
 
     download "${base_url}/SHA256SUMS.txt" "${tmp_dir}/SHA256SUMS.txt"
@@ -121,11 +122,13 @@ main() {
     verify_sha256 "${tmp_dir}/${archive}" "$archive" "${tmp_dir}/SHA256SUMS.txt"
 
     tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir"
-    mkdir -p "$INSTALL_DIR"
+    chmod +x "${tmp_dir}/${BIN_NAME}"
+    installed_ver="$("${tmp_dir}/${BIN_NAME}" --version)" || {
+        echo "下载的 Move 无法在当前系统运行，已取消安装，原版本未改动。" >&2
+        exit 1
+    }
     mv "${tmp_dir}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
-    chmod +x "${INSTALL_DIR}/${BIN_NAME}"
 
-    installed_ver="$("${INSTALL_DIR}/${BIN_NAME}" --version 2>/dev/null || echo "${BIN_NAME}")"
     echo ""
     echo "✓ ${installed_ver} 已安装至: ${INSTALL_DIR}/${BIN_NAME}"
 

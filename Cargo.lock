@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "move-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -607,12 +607,14 @@ dependencies = [
  "move-providers",
  "move-registry",
  "move-tui",
+ "tempfile",
  "which",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "move-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -628,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "move-providers"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "dirs",
@@ -642,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "move-registry"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "dirs",
@@ -654,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "move-tui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "crossterm",

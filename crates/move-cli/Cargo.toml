@@ -17,4 +17,8 @@ move-core = { path = "../move-core" }
 move-providers = { path = "../move-providers" }
 move-registry = { path = "../move-registry" }
 move-tui = { path = "../move-tui" }
+tempfile.workspace = true
 which.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

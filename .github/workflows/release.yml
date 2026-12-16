@@ -36,11 +36,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
             bin: move
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             ext: tar.gz
             bin: move
-            cross_linux_arm64: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: zip
@@ -58,17 +57,22 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        if: runner.os != 'Linux'
 
-      - name: Install Linux ARM64 cross-linker
-        if: matrix.cross_linux_arm64
+      - name: Build and run on Ubuntu 22.04
+        if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          docker run --rm -v "$PWD:/src" -w /src -v "$(rustc --print sysroot):/rust:ro" ubuntu:22.04 bash -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev
+            export PATH=/rust/bin:$PATH
+            cargo build --locked --release --target ${{ matrix.target }} --bin move
+            target/${{ matrix.target }}/release/move --version
+          '
 
       - name: Build release binary
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }} --bin move
+        if: runner.os != 'Linux'
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin move
 
       - name: Package archive (Unix)
         if: runner.os != 'Windows'

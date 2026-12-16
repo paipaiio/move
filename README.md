@@ -51,7 +51,9 @@
 curl -fsSL https://raw.githubusercontent.com/paipaiio/move/main/install.sh | sh
 ```
 
-> 安装前会先打印安装计划并要求 `[y/N]` 确认；支持 `MOVE_INSTALL_DIR` 自定义目录、`MOVE_VERSION=v0.1.4` 指定版本、`MOVE_YES=1` 跳过确认；下载后会按 Release 中的 `SHA256SUMS.txt` 校验，不一致即中止安装。
+Ubuntu 22.04 的 x86_64 和 ARM64 机器都可以直接安装。如果旧版因缺少 `GLIBC` 而无法启动，请重新运行上面的安装命令。
+
+> 安装前会列出计划并请你确认。可以用 `MOVE_INSTALL_DIR` 自定义目录、`MOVE_VERSION=v0.1.5` 指定版本、`MOVE_YES=1` 跳过确认。脚本会核对下载文件的 SHA256，并在新程序能启动后才替换旧版。
 
 ### Windows (PowerShell)
 
@@ -161,7 +163,9 @@ move restore --resume
 
 **在脚本中使用时**，正式恢复会继续执行其余步骤。只要有安装失败、缺少工具或待手动映射的项目，结束时就会返回非零退出码。已安装和系统不兼容的跳过项不算失败。演练只报告计划安装数。
 
-在自动化环境或输出重定向时，预览和恢复会隐藏自定义命令和含私有源地址的 Conda 安装命令，详细模式也不转发这类命令的输出。重定向日志时，自定义命令仍能接收通过管道传入的内容。要查看原文，请在交互式终端运行 `move plan`。
+在自动化环境或输出重定向时，预览和恢复会隐藏自定义命令和含私有源地址的 Conda 安装命令，详细模式也不转发这类命令的输出。要查看原文，请在交互式终端运行 `move plan`。
+
+如果自定义命令要从管道或文件接收配置，请只勾选这一项，用 `move plan` 确认只会执行这一条命令。假设命令要写入 `app.conf`，请从独立备份读取，例如 `move restore -y < backup/app.conf`。**输入文件和写入目标必须是不同的文件**，否则命令可能先清空原文件。输入里只放配置，别在开头加一行 `y`。省略 `-y` 或有多项安装共用输入时，恢复和续传都会在执行前停止。
 
 清单为顶层 Python 包、Node 全局包或 mise 运行时指定了版本时，Move 会按这个版本安装和核对。只装了其他版本时，仍会执行安装。
 
@@ -233,7 +237,7 @@ move restore --resume
 | **系统软件 / CLI** | Homebrew (`brew` / `brew-cask`), WinGet, Scoop, APT, DNF, Pacman | `INSTALL_RECEIPT.json` / `apt-mark showmanual` / `dnf --userinstalled` / `pacman -Qqe` |
 | **Python 生态** | `pip`, `uv tool`, `uv python`, `pipx`, `pyenv`, `conda` / `mamba` | `dist-info/METADATA` 依赖图提取顶层包；Conda 导出 `--from-history` |
 | **Node.js 生态** | `fnm`, `nvm`, `volta`, `npm`, `pnpm`, `yarn`, `bun` | 运行时版本 + `--depth=0` 全局 CLI 包 |
-| **多语言 / Rust / Go** | `mise`, `cargo install`, `$GOPATH/bin` | 读取 `mise ls` 和 Cargo 的 `.crates.toml` 安装记录，用 `go version -m` 反查模块路径 |
+| **多语言 / Rust / Go** | `mise`, `cargo install`, `$GOPATH/bin` | 读取 `mise ls`，按 `CARGO_INSTALL_ROOT` 或 Cargo 配置查找 `.crates.toml` 安装记录，用 `go version -m` 反查模块路径 |
 | **IDE & 仓库巡检** | VS Code, Cursor, Windsurf, Git 工作区 | `--list-extensions` + 巡检本地未提交 / 未推送的脏仓库 |
 
 ---
@@ -281,7 +285,7 @@ Move 会继续执行其余步骤，默认把进度保存在 `~/.move/state.json`
 <details>
 <summary><b>4. 别人发给我的清单可以直接用吗？</b></summary>
 
-可以先用 `move plan <清单>` 查看全部将执行的命令。清单里的自定义命令（`custom` 映射）会原样在本机执行，所以在终端里运行 `move restore` 时，确认前一定会把它们完整列出来（输出被重定向或在 CI 里运行时只列条目名，以免命令里的令牌进日志）；来源不明的清单，请先确认这些命令再输入 `y`。
+清单里的自定义命令（`custom` 映射）会原样在本机执行。请先在交互式终端里运行 `move plan <清单>` 核对命令，确认来源可信后再输入 `y` 或使用 `-y`。输出被重定向或在 CI 里运行时只列条目名，以免命令里的令牌进入日志。
 
 </details>
 
@@ -313,6 +317,7 @@ cargo = "ripgrep"
 - **v0.1（已发布）**：零依赖跨平台单文件 CLI + 三栏自适应 TUI + Python 依赖图去噪 + 跨 OS 映射引擎 + DAG 断点续传 + 全平台 GitHub Actions 自动发布
 - **v0.1.1 – v0.1.3（已发布）**：并行扫描、`restore` 幂等跳过已安装包、`-v` 实时日志、TUI `/` 搜索与弹窗内搜索本地候选包、Linux 发行版预览切换、`move update` 自更新；恢复前体检、自动先装缺少的工具、固定版本 Python 跨系统保版本、conda 包去噪、自定义命令执行前完整列出、安装与更新强制 SHA256 校验
 - **v0.1.4** 续传会核对版本和安装命令，恢复未完成会返回非零退出码，演练单独统计。可在清单里勾选 Conda 环境，Ubuntu 会优先补装依赖工具。
+- **v0.1.5** 支持 Ubuntu 22.04 直接安装。修复了管道传入的配置被确认提示读走、从其他目录扫描时漏掉 Cargo 工具的问题。
 - **v0.2（规划中）**：
   - Dotfiles、国内镜像源（`pip`/`npm`/`cargo`/`go`）与 AI 工具配置（MCP / Skills / Ollama）扫描迁移
   - `age` 端到端加密敏感凭证（`.ssh` / `.env`）与局域网 P2P 配对码直传（`move send` / `move receive`）

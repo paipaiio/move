@@ -208,38 +208,97 @@ fn checkpoint_cannot_replace_the_input_manifest() {
     assert!(!fixture.0.join("should-not-exist").exists());
 }
 
+fn piped_restore(fixture: &Fixture, args: &[&str], data: &[u8]) -> Output {
+    use std::io::Write;
+
+    let (input, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(data).unwrap();
+    drop(writer);
+    restore_with_input(fixture, args, input)
+}
+
+fn restore_with_input(
+    fixture: &Fixture,
+    args: &[&str],
+    input: impl Into<std::process::Stdio>,
+) -> Output {
+    fixture
+        .command()
+        .env("CI", "true")
+        .args([
+            "restore",
+            "test.toml",
+            "--no-skip-installed",
+            "--state",
+            "state.json",
+        ])
+        .args(args)
+        .stdin(input)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn redirected_configuration_must_have_a_single_destination() {
+    let fixture = Fixture::new("shared-input");
+    let source = fixture.0.join("backup.conf");
+    let first = fixture.0.join("first.conf");
+    let second = fixture.0.join("second.conf");
+    let input = b"port=7301\n";
+    fs::write(&source, input).unwrap();
+    fs::write(&first, "first").unwrap();
+    fs::write(&second, "second").unwrap();
+    fixture.run(&["cat > first.conf", "cat > second.conf"], &["--dry-run"]);
+    for out in [
+        piped_restore(&fixture, &["-y"], input),
+        restore_with_input(
+            &fixture,
+            &["-y", "--resume"],
+            fs::File::open(&source).unwrap(),
+        ),
+    ] {
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("单独"));
+        assert!(!fixture.0.join("state.json").exists());
+    }
+    #[cfg(unix)]
+    {
+        fixture.run(&["cat > first.conf"], &["--dry-run"]);
+        let out = restore_with_input(&fixture, &["-y"], fs::File::open(&source).unwrap());
+        assert!(out.status.success());
+        assert_eq!(fs::read(&first).unwrap(), input);
+        assert_eq!(fs::read(source).unwrap(), input);
+    }
+}
+
+#[test]
+fn piped_configuration_cannot_confirm_its_own_install() {
+    let fixture = Fixture::new("piped-confirm");
+    let path = fixture.0.join("app.conf");
+    fs::write(&path, "old settings").unwrap();
+    fixture.run(&["cat > app.conf"], &["--dry-run"]);
+    for args in [&[][..], &["--resume"]] {
+        let out = piped_restore(&fixture, args, b"y\nport=7301\n");
+        assert_eq!(fs::read(&path).unwrap(), b"old settings");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("-y"));
+        assert!(!fixture.0.join("state.json").exists());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn verbose_redirects_keep_the_pipe_input_but_not_the_command_output() {
-    use std::io::Write;
-    use std::process::Stdio;
-
     let fixture = Fixture::new("piped-input");
     let path = fixture.0.join("app.conf");
     fs::write(&path, "old settings").unwrap();
     let command = "cat > app.conf; echo private-output; echo private-error >&2";
     let (out, _) = fixture.run(&[command], &["--dry-run"]);
     assert!(out.status.success());
-    let mut child = fixture
-        .command()
-        .env("CI", "true")
-        .args([
-            "restore",
-            "test.toml",
-            "-y",
-            "-v",
-            "--no-skip-installed",
-            "--state",
-            "state.json",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
     let input = b"port=7301\nmode=local\n";
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = piped_restore(&fixture, &["-y", "-v"], input);
     assert!(output.status.success());
     assert_eq!(fs::read(path).unwrap(), input);
     for stream in [
@@ -321,34 +380,56 @@ category = "lang-tool"
 fn cargo_scan_reads_package_versions_from_the_selected_install_root() {
     let fixture = Fixture::new("cargo-root");
     let dir = &fixture.0;
-    for name in ["cargo-home", "configured", "explicit"] {
-        let root = dir.join(name);
-        fs::create_dir(&root).unwrap();
+    let project = dir.join("project");
+    let home = dir.join("cargo-home");
+    for (name, root) in [
+        ("default", home.clone()),
+        ("configured", dir.join("tools")),
+        ("cwd", project.join("tools")),
+    ] {
+        fs::create_dir_all(&root).unwrap();
         fs::write(
             root.join(".crates.toml"),
             format!("[v1]\n\"{name} 2.3.4 (registry+https://example.invalid)\" = [\"a\", \"b\"]\n"),
         )
         .unwrap();
     }
-    for name in ["cargo-home", "configured", "explicit"] {
-        let mut command = fixture.command();
-        command
-            .env("CARGO_HOME", dir.join("cargo-home"))
-            .env_remove("CARGO_INSTALL_ROOT")
-            .args(["scan", "--only", "cargo", "-o", "out.toml"]);
-        if name == "configured" {
+    let absolute = dir.join("tools");
+    let absolute = absolute.to_str().unwrap();
+    for (cwd, config, env, name) in [
+        (&project, "", None, "default"),
+        (&project, "./tools", None, "configured"),
+        (&project, "tools/", None, "configured"),
+        (&project, "tools", None, "cwd"),
+        (&project, absolute, None, "configured"),
+        (&project, "./tools", Some("./tools"), "cwd"),
+        (&project, "tools", Some(absolute), "configured"),
+        (&home, "./tools", None, "configured"),
+    ] {
+        if !config.is_empty() {
             fs::write(
-                dir.join("cargo-home/config.toml"),
-                "[install]\nroot = 'configured'\n",
+                home.join("config.toml"),
+                format!("[install]\nroot = '{config}'\n"),
             )
             .unwrap();
         }
-        if name == "explicit" {
-            command.env("CARGO_INSTALL_ROOT", dir.join("explicit"));
+        let cargo_home = if cwd == &home {
+            "."
+        } else {
+            home.to_str().unwrap()
+        };
+        let mut command = fixture.command();
+        command
+            .current_dir(cwd)
+            .env("CARGO_HOME", cargo_home)
+            .env_remove("CARGO_INSTALL_ROOT")
+            .args(["scan", "--only", "cargo", "-o", "out.toml"]);
+        if let Some(root) = env {
+            command.env("CARGO_INSTALL_ROOT", root);
         }
         let out = command.output().unwrap();
         assert!(out.status.success(), "{out:?}");
-        let manifest = move_core::manifest::MoveManifest::load_toml(&dir.join("out.toml")).unwrap();
+        let manifest = move_core::manifest::MoveManifest::load_toml(&cwd.join("out.toml")).unwrap();
         assert_eq!(manifest.items.len(), 1);
         assert_eq!(manifest.items[0].name, name);
         assert_eq!(manifest.items[0].version.as_deref(), Some("2.3.4"));
