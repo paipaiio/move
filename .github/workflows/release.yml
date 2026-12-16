@@ -80,7 +80,7 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
-          cp README.md LICENSE dist/
+          cp README.md README.en.md LICENSE dist/
           tar -czf "move-${{ matrix.target }}.tar.gz" -C dist .
 
       - name: Package archive (Windows)
@@ -89,7 +89,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
-          Copy-Item README.md, LICENSE dist/
+          Copy-Item README.md, README.en.md, LICENSE dist/
           Compress-Archive -Path dist/* -DestinationPath "move-${{ matrix.target }}.zip" -Force
 
       - uses: actions/upload-artifact@v4
