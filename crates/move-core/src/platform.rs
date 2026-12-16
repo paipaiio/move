@@ -54,6 +54,9 @@ impl FromStr for TargetOs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LinuxDistro {
+    // Schema 1.0 records the family, while planning distinguishes Ubuntu locally.
+    #[serde(rename(serialize = "debianubuntu"))]
+    Ubuntu,
     DebianUbuntu,
     FedoraRhel,
     Arch,
@@ -61,13 +64,22 @@ pub enum LinuxDistro {
 }
 
 impl LinuxDistro {
+    pub fn uses_apt(self) -> bool {
+        matches!(self, Self::Ubuntu | Self::DebianUbuntu | Self::Unknown)
+    }
+
     pub fn detect() -> Option<Self> {
         if TargetOs::current() != TargetOs::Linux {
             return None;
         }
         let content = std::fs::read_to_string("/etc/os-release").ok()?;
         let lower = content.to_ascii_lowercase();
-        if lower.contains("ubuntu") || lower.contains("debian") || lower.contains("pop") {
+        if lower
+            .lines()
+            .any(|line| matches!(line, "id=ubuntu" | "id=\"ubuntu\""))
+        {
+            Some(Self::Ubuntu)
+        } else if lower.contains("ubuntu") || lower.contains("debian") || lower.contains("pop") {
             Some(Self::DebianUbuntu)
         } else if lower.contains("fedora")
             || lower.contains("rhel")

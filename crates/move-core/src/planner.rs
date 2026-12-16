@@ -1,6 +1,7 @@
 use crate::manifest::{ItemCategory, MoveManifest, PackageItem};
 use crate::platform::{run_preflight, LinuxDistro, PreflightCheck, TargetOs};
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +41,43 @@ impl ExecSpec {
         }
     }
 
+    pub(crate) fn private_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Shell { .. } => Some("自定义命令"),
+            Self::Structured { program, args }
+                if program == "conda" && args.iter().any(|a| a == "-c" || a.contains("://")) =>
+            {
+                Some("Conda 环境安装命令")
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn preview(&self) -> String {
+        match self.private_label() {
+            Some(label) if !crate::runner::interactive_output() => format!("{label}（内容已隐藏）"),
+            _ => self.display_command(),
+        }
+    }
+
+    pub(crate) fn npm_override(&self, prefix: &OnceCell<Option<String>>) -> Option<Self> {
+        let Self::Structured { program, args } = self else {
+            return None;
+        };
+        if program != "npm"
+            || !args.iter().any(|a| a == "-g")
+            || args
+                .iter()
+                .any(|a| a == "--prefix" || a.starts_with("--prefix="))
+        {
+            return None;
+        }
+        let dir = prefix.get_or_init(system_npm_user_prefix).as_ref()?;
+        let mut args = args.clone();
+        args.extend(["--prefix".into(), dir.clone()]);
+        Some(Self::structured(program, args))
+    }
+
     pub fn display_command(&self) -> String {
         match self {
             Self::Structured { program, args } => {
@@ -71,7 +109,7 @@ pub struct PlanStep {
 
 impl PlanStep {
     pub fn command_preview(&self) -> Option<String> {
-        self.exec.as_ref().map(ExecSpec::display_command)
+        self.exec.as_ref().map(ExecSpec::preview)
     }
 
     /// The program that must exist on the target for this step to run (`sudo apt-get` -> `apt-get`).
@@ -85,6 +123,23 @@ impl PlanStep {
             ExecSpec::Shell { .. } => None,
         }
     }
+
+    // The upstream Linux installers leave no package-manager record.
+    fn linux_brew_alternative(&self) -> Option<(&'static str, &'static str)> {
+        if self.required_program() != Some("brew")
+            || self.target_provider.as_deref() != Some("brew")
+        {
+            return None;
+        }
+        match self.target_package.as_deref()? {
+            "nvm" => Some((
+                "nvm",
+                "https://github.com/nvm-sh/nvm#installing-and-updating",
+            )),
+            "ollama" => Some(("ollama", "https://docs.ollama.com/linux")),
+            _ => None,
+        }
+    }
 }
 
 /// Canonical registry id of the tool that provides `program`, for tools Move can install itself.
@@ -96,7 +151,7 @@ pub fn tool_for_program(program: &str) -> Option<&'static str> {
         "pipx" => "pipx",
         "pyenv" => "pyenv",
         "mise" => "mise",
-        "cargo" => "rustup",
+        "cargo" | "rustup" => "rustup",
         "go" => "go",
         "npm" => "nodejs",
         "pnpm" => "pnpm",
@@ -110,6 +165,22 @@ pub fn tool_for_program(program: &str) -> Option<&'static str> {
     })
 }
 
+/// Debian and Ubuntu package npm separately from node, and cargo separately from rustup.
+pub fn tool_on_target(
+    program: &str,
+    os: TargetOs,
+    distro: Option<LinuxDistro>,
+) -> Option<&'static str> {
+    if os == TargetOs::Linux && distro.unwrap_or(LinuxDistro::DebianUbuntu).uses_apt() {
+        match program {
+            "npm" => return Some("npm"),
+            "cargo" => return Some("cargo"),
+            _ => {}
+        }
+    }
+    tool_for_program(program)
+}
+
 /// The package manager a fresh install of the target OS ships with.
 fn default_manager(target_os: TargetOs, linux_distro: Option<LinuxDistro>) -> &'static str {
     match target_os {
@@ -118,7 +189,7 @@ fn default_manager(target_os: TargetOs, linux_distro: Option<LinuxDistro>) -> &'
         TargetOs::Linux => match linux_distro.unwrap_or(LinuxDistro::DebianUbuntu) {
             LinuxDistro::FedoraRhel => "dnf",
             LinuxDistro::Arch => "pacman",
-            LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => "apt-get",
+            LinuxDistro::Ubuntu | LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => "apt-get",
         },
     }
 }
@@ -131,6 +202,7 @@ pub fn root_manager(program: &str) -> Option<&'static str> {
         }
         "winget" => "缺少 WinGet，请先从 Microsoft Store 安装「应用安装程序」(App Installer)",
         "scoop" => "缺少 Scoop，请先在 PowerShell 中运行 irm get.scoop.sh | iex",
+        "snap" => "本机没有 Snap，请先安装对应软件，再继续恢复。",
         "apt-get" => "本机没有 APT（不是 Debian / Ubuntu），请在 TUI 里改用本系统的包管理器",
         "dnf" => "本机没有 DNF（不是 Fedora / RHEL），请在 TUI 里改用本系统的包管理器",
         "pacman" => "本机没有 Pacman（不是 Arch），请在 TUI 里改用本系统的包管理器",
@@ -152,39 +224,60 @@ impl MigrationPlan {
         self.steps.iter().filter(|s| s.action == action).count()
     }
 
-    /// Marks any `Install` step as `AlreadyInstalled` when `(target_provider, target_package)`
-    /// or `canonical_id` already exists in the local machine's installed index.
-    pub fn mark_already_installed(&mut self, installed_keys: &HashSet<String>) {
+    pub fn mark_already_installed(&mut self, installed: &HashSet<String>) {
         for step in &mut self.steps {
-            if step.action != StepAction::Install {
-                continue;
-            }
-            let mut hit = false;
-            if let (Some(tp), Some(tpkg)) = (&step.target_provider, &step.target_package) {
-                let k1 = format!("{}:{}", tp.to_ascii_lowercase(), tpkg.to_ascii_lowercase());
-                let k2 = format!("pkg:{}", tpkg.to_ascii_lowercase());
-                if installed_keys.contains(&k1) || installed_keys.contains(&k2) {
-                    hit = true;
-                }
-            }
-            // A version-pinned package (`node@20`) whose canonical id is version-less (`nodejs`)
-            // must not count as installed just because some other version is present.
-            let pinned_but_generic = is_version_pinned(&step.source_name)
-                && step
-                    .canonical_id
-                    .as_deref()
-                    .is_some_and(|c| !c.contains('@'));
-            if let Some(cid) = step.canonical_id.as_ref().filter(|_| !pinned_but_generic) {
-                let kc = format!("canonical:{}", cid.to_ascii_lowercase());
-                if installed_keys.contains(&kc) {
-                    hit = true;
-                }
-            }
-            if hit {
+            if step.is_installed(self.target_os, installed) {
                 step.action = StepAction::AlreadyInstalled;
-                step.reason = "本机已安装（幂等自动跳过）".into();
+                step.reason = "本机已安装，自动跳过".into();
             }
         }
+    }
+}
+
+impl PlanStep {
+    fn is_installed(&self, os: TargetOs, keys: &HashSet<String>) -> bool {
+        let (Some(provider), Some(package)) = (
+            self.target_provider.as_deref(),
+            self.target_package.as_deref(),
+        ) else {
+            return false;
+        };
+        if os == TargetOs::Linux
+            && matches!(self.action, StepAction::Install | StepAction::MissingTool)
+            && (self.linux_brew_alternative().is_some() || (provider, package) == ("snap", "code"))
+            && keys.contains(&format!("native:{package}"))
+        {
+            return true;
+        }
+        if self.action != StepAction::Install {
+            return false;
+        }
+        // In older manifests a custom target can contain only the literal script.
+        if matches!(self.exec, Some(ExecSpec::Shell { .. }))
+            && keys.contains(&format!("pkg:{}", self.source_name.to_ascii_lowercase()))
+        {
+            return true;
+        }
+        // A canonical name alone cannot satisfy a requested version.
+        let lower = package.to_ascii_lowercase();
+        match provider {
+            "conda" => return keys.contains(&format!("conda:{lower}")),
+            "pip" | "uv-pip" if package.contains("==") => {
+                return keys.contains(&format!("pip-top:{lower}"))
+            }
+            "mise" | "npm-global" | "pnpm-global" | "yarn-global" | "bun-global"
+                if package != self.source_name && package.contains('@') =>
+            {
+                return keys.contains(&format!("{provider}:{package}"))
+            }
+            _ => {}
+        }
+        keys.contains(&format!("{}:{lower}", provider.to_ascii_lowercase()))
+            || keys.contains(&format!("pkg:{lower}"))
+            || self.canonical_id.as_ref().is_some_and(|id| {
+                (!is_version_pinned(&self.source_name) || id.contains('@'))
+                    && keys.contains(&format!("canonical:{}", id.to_ascii_lowercase()))
+            })
     }
 }
 
@@ -238,39 +331,49 @@ pub fn ensure_tools<T: PackageTranslator>(
         linux_distro,
         on_path,
         assume_root_managers,
-        // tool id -> program the providing step itself needs (None: nothing / already checked)
+        // A tool already in the manifest can itself depend on another bootstrap step.
         provided: steps
             .iter()
-            .filter(|s| matches!(s.action, StepAction::Install | StepAction::AlreadyInstalled))
-            .filter_map(|s| {
+            .enumerate()
+            .filter(|(_, s)| matches!(s.action, StepAction::Install | StepAction::AlreadyInstalled))
+            .filter_map(|(i, s)| {
                 let c = s.canonical_id.as_deref()?;
                 let tool = c.split('@').next().unwrap_or(c).to_ascii_lowercase();
-                let needs = (s.action == StepAction::Install)
-                    .then(|| s.required_program().map(str::to_string))
-                    .flatten();
-                Some((tool, needs))
+                Some((tool, (s.action == StepAction::Install).then_some(i)))
             })
             .collect(),
+        promoted: HashSet::new(),
         failed: HashMap::new(),
         bootstrap: Vec::new(),
     };
 
-    for step in steps.iter_mut() {
+    for i in 0..steps.len() {
+        let step = &steps[i];
         if step.action != StepAction::Install {
             continue;
         }
         let Some(program) = step.required_program().map(str::to_string) else {
             continue;
         };
-        if let Err(cause) = resolver.ensure(&program, 0) {
+        if let Err(cause) = resolver.ensure(&program, 0, steps) {
+            let step = &mut steps[i];
             step.action = StepAction::MissingTool;
-            step.reason = format!("需要 {program}：{cause}");
+            step.reason = match (target_os, step.linux_brew_alternative()) {
+                (TargetOs::Linux, Some((tool, url))) => {
+                    format!("未找到 Homebrew。也可按官方说明安装 {tool}，再继续恢复：{url}")
+                }
+                _ => format!("需要 {program}：{cause}"),
+            };
         }
     }
 
-    let mut bootstrap = std::mem::take(&mut resolver.bootstrap);
-    bootstrap.append(steps);
-    *steps = bootstrap;
+    let mut ordered = resolver.bootstrap;
+    for (i, step) in steps.drain(..).enumerate() {
+        if !resolver.promoted.contains(&i) {
+            ordered.push(step);
+        }
+    }
+    *steps = ordered;
 }
 
 struct ToolResolver<'a, T: PackageTranslator> {
@@ -279,26 +382,30 @@ struct ToolResolver<'a, T: PackageTranslator> {
     linux_distro: Option<LinuxDistro>,
     on_path: &'a dyn Fn(&str) -> bool,
     assume_root_managers: bool,
-    provided: HashMap<String, Option<String>>,
+    provided: HashMap<String, Option<usize>>,
+    promoted: HashSet<usize>,
     failed: HashMap<String, String>,
     bootstrap: Vec<PlanStep>,
 }
 
 impl<T: PackageTranslator> ToolResolver<'_, T> {
     /// `Err` carries the root cause (the first thing that cannot be had), not a chain.
-    fn ensure(&mut self, program: &str, depth: u8) -> Result<(), String> {
+    fn ensure(&mut self, program: &str, depth: u8, steps: &[PlanStep]) -> Result<(), String> {
         if (self.on_path)(program) {
             return Ok(());
         }
         if let Some(cause) = root_manager(program) {
             let native = default_manager(self.target_os, self.linux_distro);
-            return if self.assume_root_managers && program == native {
+            let desktop_snap = self.target_os == TargetOs::Linux
+                && self.linux_distro == Some(LinuxDistro::Ubuntu)
+                && program == "snap";
+            return if self.assume_root_managers && (program == native || desktop_snap) {
                 Ok(())
             } else {
                 Err(cause.to_string())
             };
         }
-        let Some(tool) = tool_for_program(program) else {
+        let Some(tool) = tool_on_target(program, self.target_os, self.linux_distro) else {
             return Ok(());
         };
         if let Some(err) = self.failed.get(tool) {
@@ -308,11 +415,25 @@ impl<T: PackageTranslator> ToolResolver<'_, T> {
             return Err(format!("{program} 依赖链过长，请先手动安装"));
         }
 
-        // A step of the user's own manifest installs it; fine if that step itself can run.
         let mut cause = None;
-        if let Some(needs) = self.provided.get(tool).cloned() {
-            match needs.map_or(Ok(()), |dep| self.ensure(&dep, depth + 1)) {
-                Ok(()) => return Ok(()),
+        if let Some(&index) = self.provided.get(tool) {
+            let Some(i) = index else { return Ok(()) };
+            let step = &steps[i];
+            match step
+                .required_program()
+                .map_or(Ok(()), |dep| self.ensure(dep, depth + 1, steps))
+            {
+                Ok(()) => {
+                    // Preserve the selected package, its version and any explicit overrides.
+                    // Move it ahead of the first consumer, including other stage-zero tools.
+                    if self.promoted.insert(i) {
+                        let mut provider = step.clone();
+                        provider.stage = 0;
+                        self.bootstrap.push(provider);
+                    }
+                    self.provided.insert(tool.into(), None);
+                    return Ok(());
+                }
                 Err(e) => cause = Some(e),
             }
         }
@@ -330,7 +451,7 @@ impl<T: PackageTranslator> ToolResolver<'_, T> {
             })),
             Some(step) => {
                 let dep = step.required_program().map(str::to_string);
-                match dep.map_or(Ok(()), |d| self.ensure(&d, depth + 1)) {
+                match dep.map_or(Ok(()), |d| self.ensure(&d, depth + 1, steps)) {
                     Ok(()) => {
                         self.provided.insert(tool.to_string(), None);
                         self.bootstrap.push(step);
@@ -357,8 +478,20 @@ pub fn build_plan<T: PackageTranslator>(
     // Planning for this machine checks the real PATH; for another OS the target is
     // assumed to be a fresh machine that already has its native package manager.
     let is_local = target_os == TargetOs::current();
-    let on_path = move |prog: &str| is_local && which::which(prog).is_ok();
-    build_plan_with(
+    let cargo_ready = std::cell::OnceCell::new();
+    let on_path = |prog: &str| {
+        if !is_local {
+            return false;
+        }
+        let Ok(program) = which::which(prog) else {
+            return false;
+        };
+        if prog == "cargo" && linux_distro == Some(LinuxDistro::Ubuntu) {
+            return *cargo_ready.get_or_init(|| ubuntu_cargo_ready(&program));
+        }
+        true
+    };
+    let mut plan = build_plan_with(
         manifest,
         target_os,
         linux_distro,
@@ -366,7 +499,99 @@ pub fn build_plan<T: PackageTranslator>(
         translator,
         &on_path,
         !is_local,
-    )
+    );
+    if is_local && target_os == TargetOs::Linux {
+        let prefix = OnceCell::new();
+        for step in &mut plan.steps {
+            if let Some(cmd) = step.exec.as_ref().and_then(|cmd| cmd.npm_override(&prefix)) {
+                step.exec = Some(cmd);
+            }
+        }
+    }
+    plan
+}
+
+// Ubuntu's cargo may just be rustup. Even querying the active toolchain can
+// install a project's pinned Rust version, so never run either binary here.
+fn ubuntu_cargo_ready(cargo: &std::path::Path) -> bool {
+    let Ok(rustup) = which::which("rustup") else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (cargo.metadata(), rustup.metadata()) {
+            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    if cargo.canonicalize().ok() != rustup.canonicalize().ok() {
+        return true;
+    }
+    let root = std::env::var_os("RUSTUP_HOME")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|dir| dir.join(".rustup")));
+    root.is_some_and(|home| {
+        std::fs::read_dir(home.join("toolchains")).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|t| t.path().join("bin/cargo").is_file())
+        })
+    })
+}
+
+/// Only override a built-in npm prefix when the current user cannot write there.
+pub fn system_npm_user_prefix() -> Option<String> {
+    if !cfg!(target_os = "linux")
+        || which::which("npm").ok()? != std::path::Path::new("/usr/bin/npm")
+    {
+        return None;
+    }
+    let config =
+        crate::runner::run_capture("npm", &["config", "list", "--long", "--global"]).ok()?;
+    if !config.success || !needs_user_prefix(&config.stdout, unwritable) {
+        return None;
+    }
+    dirs::home_dir()?.join(".local").to_str().map(str::to_owned)
+}
+
+// Only the active prefix in the default or built-in layer is ours to adjust.
+fn needs_user_prefix(config: &str, blocked: impl Fn(&std::path::Path) -> bool) -> bool {
+    let mut builtin = false;
+    for line in config.lines() {
+        if let Some(layer) = line.strip_prefix("; \"") {
+            builtin = layer.starts_with("default\"") || layer.starts_with("builtin\"");
+        } else if let Some(value) = line.strip_prefix("prefix = ") {
+            let dir = value.trim().trim_matches('"');
+            return builtin
+                && matches!(dir, "/usr" | "/usr/local")
+                && ["bin", "lib/node_modules"]
+                    .iter()
+                    .any(|path| blocked(&std::path::Path::new(dir).join(path)));
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn unwritable(dir: &std::path::Path) -> bool {
+    use rustix::fs::{access, Access};
+    use rustix::io::Errno;
+    // If npm has never installed a package, it needs to create node_modules first.
+    dir.ancestors().find(|p| p.is_dir()).is_some_and(|parent| {
+        matches!(
+            access(parent, Access::WRITE_OK | Access::EXEC_OK),
+            Err(Errno::ACCESS | Errno::ROFS)
+        )
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unwritable(_: &std::path::Path) -> bool {
+    false
 }
 
 /// `build_plan` with the target machine's tool lookup injected (used by tests to model
@@ -396,9 +621,6 @@ pub fn build_plan_with<T: PackageTranslator>(
 
     // Add conda environment recreation steps at stage 3.
     for env in manifest.conda_envs.iter().filter(|e| e.selected) {
-        if env.dependencies.is_empty() {
-            continue;
-        }
         let mut args = vec![
             "create".to_string(),
             "-y".to_string(),
@@ -458,6 +680,32 @@ pub fn build_plan_with<T: PackageTranslator>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npm_keeps_writable_and_explicit_prefixes() {
+        let system = "; \"builtin\" config from npmrc\nprefix = \"/usr/local\" ";
+        assert!(!needs_user_prefix(system, |_| false));
+        for dir in ["bin", "lib/node_modules"] {
+            assert!(needs_user_prefix(system, |path| path.ends_with(dir)));
+        }
+        for source in ["user", "global", "env"] {
+            let explicit = system.replace("builtin", source);
+            assert!(!needs_user_prefix(&explicit, |_| true));
+        }
+        assert!(!needs_user_prefix(
+            &system.replace("/usr/local", "/opt/node"),
+            |_| true
+        ));
+        let npm = ExecSpec::structured("npm", ["install", "-g", "pm2"]);
+        assert!(npm.npm_override(&OnceCell::from(None)).is_none());
+        let fallback = OnceCell::from(Some("/home/test/.local".to_owned()));
+        let adjusted = npm.npm_override(&fallback).unwrap();
+        assert_eq!(
+            adjusted.display_command(),
+            "npm install -g pm2 --prefix /home/test/.local"
+        );
+        assert!(adjusted.npm_override(&fallback).is_none());
+    }
 
     #[test]
     fn marks_already_installed_by_provider_and_canonical_id() {

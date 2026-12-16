@@ -130,6 +130,13 @@ pub fn collect_local_installed_keys(registry: &CanonicalRegistry) -> HashSet<Str
     for item in local_manifest.items {
         let p = item.provider.to_ascii_lowercase();
         let n = item.name.to_ascii_lowercase();
+        let spec = item.install_spec();
+        let spec = if p == "pip-top" {
+            spec.to_ascii_lowercase()
+        } else {
+            spec
+        };
+        keys.insert(format!("{p}:{spec}"));
         keys.insert(format!("{p}:{n}"));
         keys.insert(format!("pkg:{n}"));
         if let Some(cid) = item.canonical_id {
@@ -140,6 +147,16 @@ pub fn collect_local_installed_keys(registry: &CanonicalRegistry) -> HashSet<Str
     // and rebuilds it, losing whatever was installed into it since.
     for env in local_manifest.conda_envs {
         keys.insert(format!("conda:{}", env.name.to_ascii_lowercase()));
+    }
+    if cfg!(target_os = "linux") {
+        for tool in ["ollama", "code"] {
+            if which::which(tool).is_ok() {
+                keys.insert(format!("native:{tool}"));
+            }
+        }
+        if node::runtimes::nvm_dirs().any(|dir| dir.join("nvm.sh").is_file()) {
+            keys.insert("native:nvm".into());
+        }
     }
     keys
 }

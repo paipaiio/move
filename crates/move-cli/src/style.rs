@@ -27,8 +27,7 @@ pub fn printable(text: &str) -> String {
 }
 
 fn enabled() -> bool {
-    *ENABLED
-        .get_or_init(|| std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal())
+    *ENABLED.get_or_init(|| std::env::var_os("NO_COLOR").is_none() && stdout_is_terminal())
 }
 
 pub struct Styled<T> {

@@ -50,7 +50,9 @@ fn assert_tools_installed_before_use(plan: &MigrationPlan, default_manager: &str
         if prog == default_manager {
             continue;
         }
-        let Some(tool) = move_core::planner::tool_for_program(prog) else {
+        let Some(tool) =
+            move_core::planner::tool_on_target(prog, plan.target_os, plan.target_linux_distro)
+        else {
             continue;
         };
         let provided_earlier = plan.steps[..i].iter().any(|p| {
@@ -176,4 +178,248 @@ fn missing_homebrew_on_this_mac_blocks_brew_steps_with_the_install_hint() {
     assert_eq!(git.action, StepAction::MissingTool);
     assert!(git.reason.contains("Homebrew"), "{}", git.reason);
     assert!(git.reason.contains("install.sh"), "{}", git.reason);
+}
+
+#[test]
+fn exact_version_must_be_installed_even_when_the_name_matches() {
+    for modern in [false, true] {
+        let mut plan = build_plan_with(
+            &fixture(),
+            TargetOs::Macos,
+            None,
+            modern,
+            &CanonicalRegistry::load_embedded().unwrap(),
+            &|_| true,
+            false,
+        );
+        let mut installed = ["pip-top:pandas", "pkg:pandas", "pip-top:pandas==3.1.0"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        plan.mark_already_installed(&installed);
+        assert_eq!(step(&plan, "pandas").action, StepAction::Install);
+        installed.insert("pip-top:pandas==3.1.1".into());
+        plan.mark_already_installed(&installed);
+        assert_eq!(step(&plan, "pandas").action, StepAction::AlreadyInstalled);
+    }
+}
+
+#[test]
+fn fresh_ubuntu_installs_uv_before_python_without_homebrew() {
+    let plan = fresh_plan(TargetOs::Linux, Some(LinuxDistro::DebianUbuntu));
+    assert_eq!(
+        step(&plan, "uv").command_preview().as_deref(),
+        Some("pipx install uv")
+    );
+    assert!(position(&plan, "bootstrap:pipx") < position(&plan, "brew:uv"));
+    assert!(position(&plan, "brew:uv") < position(&plan, "brew:python@3.15"));
+    assert_eq!(step(&plan, "python@3.15").action, StepAction::Install);
+    assert_eq!(step(&plan, "3.11.13").action, StepAction::Install);
+    assert!(plan
+        .steps
+        .iter()
+        .all(|s| s.required_program() != Some("brew")));
+}
+
+#[test]
+fn ubuntu_uses_native_installers_in_dependency_order_and_checks_real_tools() {
+    let reg = CanonicalRegistry::load_embedded().unwrap();
+    let mut manifest = fixture();
+    // Explicit pipx must be moved ahead of the automatic uv step, not installed twice.
+    manifest.items.retain(|p| p.name != "uv");
+    for name in [
+        "pipx",
+        "git-delta",
+        "dotnet",
+        "gemini-cli",
+        "bun",
+        "starship",
+    ] {
+        let mut item = manifest.items[0].clone();
+        item.name = name.to_owned();
+        item.canonical_id = reg.resolve_canonical_id(name);
+        manifest.items.push(item);
+    }
+    let ubuntu = |fresh| {
+        build_plan_with(
+            &manifest,
+            TargetOs::Linux,
+            Some(LinuxDistro::Ubuntu),
+            false,
+            &reg,
+            &|p| p == "apt-get",
+            fresh,
+        )
+    };
+    let plan = ubuntu(true);
+    assert!(position(&plan, "brew:pipx") < position(&plan, "bootstrap:uv"));
+    assert!(!ids(&plan).contains(&"bootstrap:pipx"));
+    assert!(position(&plan, "bootstrap:uv") < position(&plan, "brew:python@3.15"));
+    assert!(position(&plan, "bootstrap:npm") < position(&plan, "brew:bun"));
+    assert!(position(&plan, "bootstrap:rustup") < position(&plan, "bootstrap:cargo"));
+    assert!(position(&plan, "bootstrap:cargo") < position(&plan, "bootstrap:fnm"));
+    assert!(position(&plan, "bootstrap:fnm") < position(&plan, "fnm:22.11.0"));
+    assert_eq!(
+        step(&plan, "git-delta").target_provider.as_deref(),
+        Some("apt")
+    );
+    assert_eq!(
+        step(&plan, "dotnet").target_package.as_deref(),
+        Some("dotnet-sdk-10.0")
+    );
+    assert_eq!(step(&plan, "gemini-cli").required_program(), Some("npm"));
+    assert_eq!(
+        step(&plan, "vscode").command_preview().as_deref(),
+        Some("sudo snap install code --classic")
+    );
+    assert_eq!(step(&plan, "ms-python.python").action, StepAction::Install);
+    assert_tools_installed_before_use(&plan, "apt-get");
+    let server = ubuntu(false);
+    let ext = step(&server, "ms-python.python");
+    assert_eq!(ext.action, StepAction::MissingTool);
+    assert!(ext.reason.contains("Snap"));
+    assert_eq!(step(&server, "3.11.13").action, StepAction::Install);
+    let no_apt = build_plan_with(
+        &manifest,
+        TargetOs::Linux,
+        Some(LinuxDistro::Ubuntu),
+        false,
+        &reg,
+        &|_| false,
+        false,
+    );
+    assert_eq!(step(&no_apt, "3.11.13").action, StepAction::MissingTool);
+}
+
+#[test]
+fn linux_recognizes_upstream_installs_without_homebrew() {
+    let reg = CanonicalRegistry::load_embedded().unwrap();
+    let mut manifest = fixture();
+    manifest.conda_envs.clear();
+    manifest.items.truncate(2);
+    for (item, name) in manifest.items.iter_mut().zip(["nvm", "ollama-app"]) {
+        item.name = name.into();
+        item.canonical_id = reg.resolve_canonical_id(name);
+    }
+    let mut plan = build_plan_with(
+        &manifest,
+        TargetOs::Linux,
+        Some(LinuxDistro::Ubuntu),
+        false,
+        &reg,
+        &|_| false,
+        true,
+    );
+    assert_eq!(plan.count_by_action(StepAction::MissingTool), 2);
+    assert!(step(&plan, "nvm").reason.contains("github.com/nvm-sh/nvm"));
+    assert!(step(&plan, "ollama-app")
+        .reason
+        .contains("docs.ollama.com/linux"));
+    plan.mark_already_installed(&["native:nvm".to_owned(), "native:ollama".to_owned()].into());
+    assert_eq!(plan.count_by_action(StepAction::AlreadyInstalled), 2);
+}
+
+#[test]
+fn scoped_node_tools_and_mise_keep_the_requested_version() {
+    let reg = CanonicalRegistry::load_embedded().unwrap();
+    let mut manifest = fixture();
+    manifest.conda_envs.clear();
+    manifest.items.retain(|p| p.name == "typescript");
+    let item = &mut manifest.items[0];
+    item.name = "@example/cli".into();
+    item.canonical_id = Some("cli".into());
+    let mut runtime = item.clone();
+    runtime.name = "node".into();
+    runtime.provider = "mise".into();
+    runtime.version = Some("22.12.0".into());
+    runtime.canonical_id = Some("nodejs".into());
+    manifest.items.push(runtime);
+    let mut plan = build_plan_with(
+        &manifest,
+        TargetOs::Windows,
+        None,
+        false,
+        &reg,
+        &|_| true,
+        false,
+    );
+    let mut installed = [
+        "npm-global:@example/cli@5.8.3",
+        "pkg:@example/cli",
+        "canonical:cli",
+        "canonical:nodejs",
+        "mise:node@20.0.0",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    plan.mark_already_installed(&installed);
+    assert_eq!(plan.count_by_action(StepAction::Install), 2);
+    assert_eq!(
+        step(&plan, "@example/cli").command_preview().as_deref(),
+        Some("npm install -g @example/cli@5.9.3")
+    );
+    installed.insert("npm-global:@example/cli@5.9.3".into());
+    installed.insert("mise:node@22.12.0".into());
+    plan.mark_already_installed(&installed);
+    assert_eq!(plan.count_by_action(StepAction::AlreadyInstalled), 2);
+}
+
+#[test]
+fn selected_empty_env_and_two_mise_versions_are_independent_steps() {
+    let reg = CanonicalRegistry::load_embedded().unwrap();
+    let mut manifest = fixture();
+    manifest.conda_envs[0].dependencies.clear();
+    manifest.conda_envs[0].channels.clear();
+    manifest.items.truncate(2);
+    for (item, version) in manifest.items.iter_mut().zip(["20.0.0", "22.0.0"]) {
+        item.name = "node".into();
+        item.canonical_id = None;
+        item.provider = "mise".into();
+        item.version = Some(version.into());
+    }
+    let plan = build_plan_with(
+        &manifest,
+        TargetOs::Macos,
+        None,
+        false,
+        &reg,
+        &|_| true,
+        false,
+    );
+    assert!(ids(&plan).contains(&"mise:node@20.0.0"));
+    assert!(ids(&plan).contains(&"mise:node@22.0.0"));
+    assert_eq!(
+        step(&plan, "conda env: ml").command_preview().as_deref(),
+        Some("conda create -y -n ml")
+    );
+}
+
+#[test]
+fn ubuntu_accepts_an_existing_code_install_without_snap() {
+    let reg = CanonicalRegistry::load_embedded().unwrap();
+    let mut manifest = fixture();
+    manifest.conda_envs.clear();
+    manifest.items.retain(|p| p.provider == "vscode");
+    let mut editor = manifest.items[0].clone();
+    editor.provider = "brew-cask".into();
+    editor.name = "visual-studio-code".into();
+    editor.canonical_id = Some("vscode".into());
+    manifest.items.push(editor);
+    let mut plan = build_plan_with(
+        &manifest,
+        TargetOs::Linux,
+        Some(LinuxDistro::Ubuntu),
+        false,
+        &reg,
+        &|p| p == "code" || p == "apt-get",
+        false,
+    );
+    plan.mark_already_installed(&["native:code".into()].into());
+    assert_eq!(
+        step(&plan, "visual-studio-code").action,
+        StepAction::AlreadyInstalled
+    );
+    assert_eq!(step(&plan, "ms-python.python").action, StepAction::Install);
+    assert_eq!(plan.count_by_action(StepAction::MissingTool), 0);
 }

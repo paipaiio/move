@@ -11,4 +11,5 @@ move-core = { path = "../move-core" }
 move-registry = { path = "../move-registry" }
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 which.workspace = true

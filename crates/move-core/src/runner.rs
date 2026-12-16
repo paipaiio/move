@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader};
+use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone)]
 pub struct CmdResult {
@@ -14,11 +14,12 @@ pub struct CmdResult {
 
 /// Captures stdout/stderr of a structured program + args invocation (no shell injection).
 pub fn run_capture(program: &str, args: &[&str]) -> Result<CmdResult> {
-    let output: Output = Command::new(program)
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to execute `{program} {}`", args.join(" ")))?;
+    capture(Command::new(program).args(args))
+        .with_context(|| format!("failed to execute `{program}`"))
+}
 
+fn capture(cmd: &mut Command) -> Result<CmdResult> {
+    let output = cmd.output()?;
     Ok(CmdResult {
         success: output.status.success(),
         code: output.status.code(),
@@ -30,111 +31,49 @@ pub fn run_capture(program: &str, args: &[&str]) -> Result<CmdResult> {
 /// Runs a structured program + args directly (bypassing shell/PowerShell parsing pitfalls like `@`).
 /// When `verbose` is true, streams stdout/stderr directly to the terminal in real time.
 pub fn run_structured(program: &str, args: &[String], verbose: bool) -> Result<CmdResult> {
-    // On Windows, `.cmd` / `.bat` shims (npm, pnpm, yarn, scoop, code) need cmd /C if not an .exe.
-    let (actual_prog, actual_args): (String, Vec<String>) = resolve_program_for_os(program, args);
-
+    let (exe, args) = resolve_program_for_os(program, args);
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::inherit());
     if verbose {
-        let status = Command::new(&actual_prog)
-            .args(&actual_args)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .with_context(|| {
-                format!(
-                    "failed to execute `{actual_prog} {}`",
-                    actual_args.join(" ")
-                )
-            })?;
-        return Ok(CmdResult {
-            success: status.success(),
-            code: status.code(),
-            stdout: String::new(),
-            stderr: String::new(),
-        });
+        run_status(&mut cmd)
+    } else {
+        capture(&mut cmd)
     }
+    .with_context(|| format!("无法启动 {program}"))
+}
 
-    let mut child = Command::new(&actual_prog)
-        .args(&actual_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| {
-            format!(
-                "failed to execute `{actual_prog} {}`",
-                actual_args.join(" ")
-            )
-        })?;
+/// Custom commands and private Conda channels can contain credentials.
+pub fn interactive_output() -> bool {
+    std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+        && std::env::var_os("CI").is_none()
+}
 
-    let stderr_handle = child.stderr.take().map(|err_pipe| {
-        std::thread::spawn(move || {
-            let reader = BufReader::new(err_pipe);
-            let mut lines = Vec::new();
-            for line in reader.lines().map_while(Result::ok) {
-                lines.push(line);
-            }
-            lines.join("\n")
-        })
-    });
-
-    let mut stdout_lines = Vec::new();
-    if let Some(out_pipe) = child.stdout.take() {
-        let reader = BufReader::new(out_pipe);
-        for line in reader.lines().map_while(Result::ok) {
-            stdout_lines.push(line);
-        }
+/// Never forward the user's command, stdout or stderr to a log or a saved diagnostic.
+pub fn run_shell_command(cmd_line: &str, verbose: bool) -> Result<CmdResult> {
+    let mut cmd = if cfg!(target_os = "windows") {
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", cmd_line]);
+        cmd
+    } else {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", cmd_line]);
+        cmd
+    };
+    // A redirected log must not discard a configuration piped to the installer.
+    if !verbose || !interactive_output() {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
+    run_status(&mut cmd).context("无法启动自定义命令")
+}
 
-    let status = child.wait()?;
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
+fn run_status(cmd: &mut Command) -> Result<CmdResult> {
+    let status = cmd.status()?;
     Ok(CmdResult {
         success: status.success(),
         code: status.code(),
-        stdout: stdout_lines.join("\n"),
-        stderr,
-    })
-}
-
-/// Runs an explicit custom shell command string (used ONLY for `provider == "custom"`).
-pub fn run_shell_command(cmd_line: &str, verbose: bool) -> Result<CmdResult> {
-    let (shell, flag) = if cfg!(target_os = "windows") {
-        ("powershell", "-NoProfile")
-    } else {
-        ("sh", "-c")
-    };
-
-    let mut cmd = Command::new(shell);
-    if cfg!(target_os = "windows") {
-        cmd.args([flag, "-Command", cmd_line]);
-    } else {
-        cmd.args([flag, cmd_line]);
-    }
-
-    if verbose {
-        let status = cmd
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .with_context(|| format!("failed to invoke custom shell command: {cmd_line}"))?;
-        return Ok(CmdResult {
-            success: status.success(),
-            code: status.code(),
-            stdout: String::new(),
-            stderr: String::new(),
-        });
-    }
-
-    let output = cmd
-        .output()
-        .with_context(|| format!("failed to invoke custom shell command: {cmd_line}"))?;
-
-    Ok(CmdResult {
-        success: output.status.success(),
-        code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        stdout: String::new(),
+        stderr: String::new(),
     })
 }
 
@@ -182,6 +121,7 @@ pub fn refresh_path() {
     }
     if cfg!(target_os = "linux") {
         extra.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+        extra.push(PathBuf::from("/snap/bin"));
     }
     let existing: Vec<PathBuf> = extra.into_iter().filter(|p| p.is_dir()).collect();
     if let Some(merged) = merge_path(&current, &existing) {

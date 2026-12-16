@@ -23,10 +23,13 @@ pub struct CanonicalPackage {
     pub winget: Option<String>,
     pub scoop: Option<String>,
     pub apt: Option<String>,
+    pub ubuntu_apt: Option<String>,
+    pub snap: Option<String>,
     pub dnf: Option<String>,
     pub pacman: Option<String>,
     pub cargo: Option<String>,
     pub uv: Option<String>,
+    pub pipx: Option<String>,
     pub npm: Option<String>,
 }
 
@@ -41,6 +44,8 @@ pub struct CanonicalRegistry {
     packages: Vec<CanonicalPackage>,
     by_id: HashMap<String, usize>,
     by_alias: HashMap<String, usize>,
+    linuxbrew: bool,
+    rustup_installed: bool,
 }
 
 impl CanonicalRegistry {
@@ -69,7 +74,29 @@ impl CanonicalRegistry {
                 }
             }
         }
-        Self::from_packages(pkgs)
+        let mut registry = Self::from_packages(pkgs)?;
+        if cfg!(target_os = "linux") {
+            registry.linuxbrew = which::which("brew").is_ok();
+            if LinuxDistro::detect() == Some(LinuxDistro::Ubuntu) {
+                registry.rustup_installed = which::which("rustup").is_ok();
+                registry.check_ubuntu_packages(apt_candidate);
+            }
+        }
+        Ok(registry)
+    }
+
+    // Keep aliases for scanning, but never offer an unavailable Ubuntu installer.
+    fn check_ubuntu_packages(&mut self, available: impl Fn(&str) -> bool) {
+        for pkg in &mut self.packages {
+            let candidate = if pkg.id == "cargo" {
+                &mut pkg.apt
+            } else {
+                &mut pkg.ubuntu_apt
+            };
+            if candidate.as_deref().is_some_and(|name| !available(name)) {
+                *candidate = None;
+            }
+        }
     }
 
     pub fn user_registry_path() -> Option<PathBuf> {
@@ -144,10 +171,13 @@ impl CanonicalRegistry {
                 pkg.winget.as_deref(),
                 pkg.scoop.as_deref(),
                 pkg.apt.as_deref(),
+                pkg.ubuntu_apt.as_deref(),
+                pkg.snap.as_deref(),
                 pkg.dnf.as_deref(),
                 pkg.pacman.as_deref(),
                 pkg.cargo.as_deref(),
                 pkg.uv.as_deref(),
+                pkg.pipx.as_deref(),
                 pkg.npm.as_deref(),
             ];
             for cand in candidates.into_iter().flatten() {
@@ -165,6 +195,8 @@ impl CanonicalRegistry {
             packages,
             by_id,
             by_alias,
+            linuxbrew: false,
+            rustup_installed: false,
         })
     }
 
@@ -208,102 +240,76 @@ impl CanonicalRegistry {
         linux_distro: Option<LinuxDistro>,
         prefer_modern: bool,
     ) -> Option<(String, String, ExecSpec)> {
-        if prefer_modern {
-            if let Some(uv_pkg) = &pkg.uv {
-                return Some((
-                    "uv-tool".into(),
-                    uv_pkg.clone(),
-                    build_exec_spec("uv-tool", uv_pkg),
-                ));
+        let distro = linux_distro.unwrap_or(LinuxDistro::DebianUbuntu);
+        let native: &[(&str, &Option<String>)] = match target_os {
+            TargetOs::Macos => &[("brew", &pkg.brew), ("brew-cask", &pkg.brew_cask)],
+            TargetOs::Windows => &[("winget", &pkg.winget), ("scoop", &pkg.scoop)],
+            TargetOs::Linux => match distro {
+                // Preserve the existing APT -> Linuxbrew order where both are available.
+                _ if distro.uses_apt() && self.linuxbrew && pkg.brew.is_some() => {
+                    &[("apt", &pkg.apt), ("brew", &pkg.brew)]
+                }
+                LinuxDistro::Ubuntu => &[
+                    ("apt", &pkg.apt),
+                    ("apt", &pkg.ubuntu_apt),
+                    ("snap", &pkg.snap),
+                    ("pipx", &pkg.pipx),
+                ],
+                LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => {
+                    &[("apt", &pkg.apt), ("pipx", &pkg.pipx)]
+                }
+                LinuxDistro::FedoraRhel => &[("dnf", &pkg.dnf), ("brew", &pkg.brew)],
+                LinuxDistro::Arch => &[("pacman", &pkg.pacman), ("brew", &pkg.brew)],
+            },
+        };
+        let language = [
+            ("uv-tool", &pkg.uv),
+            ("npm-global", &pkg.npm),
+            ("cargo", &pkg.cargo),
+        ];
+        // APT-based systems can install language tools without requiring Linuxbrew.
+        let (provider, name) = prefer_modern
+            .then_some(("uv-tool", &pkg.uv))
+            .into_iter()
+            .chain(native.iter().copied())
+            .chain(language)
+            .chain((target_os == TargetOs::Linux).then_some(("brew", &pkg.brew)))
+            .find_map(|(provider, package)| package.as_deref().map(|name| (provider, name)))?;
+        let exec = match (provider, name) {
+            ("apt", "rustup") => {
+                apt_install(&["rustup", "build-essential", "pkg-config", "libssl-dev"])
             }
-        }
-
-        match target_os {
-            TargetOs::Macos => {
-                if let Some(formula) = &pkg.brew {
-                    return Some((
-                        "brew".into(),
-                        formula.clone(),
-                        build_exec_spec("brew", formula),
-                    ));
-                }
-                if let Some(cask) = &pkg.brew_cask {
-                    return Some((
-                        "brew-cask".into(),
-                        cask.clone(),
-                        build_exec_spec("brew-cask", cask),
-                    ));
-                }
+            ("cargo", _) if target_os == TargetOs::Linux && distro.uses_apt() => {
+                ExecSpec::structured("cargo", ["install", "--locked", name])
             }
-            TargetOs::Windows => {
-                if let Some(winget) = &pkg.winget {
-                    return Some((
-                        "winget".into(),
-                        winget.clone(),
-                        build_exec_spec("winget", winget),
-                    ));
-                }
-                if let Some(scoop) = &pkg.scoop {
-                    return Some((
-                        "scoop".into(),
-                        scoop.clone(),
-                        build_exec_spec("scoop", scoop),
-                    ));
-                }
-            }
-            TargetOs::Linux => {
-                let distro = linux_distro.unwrap_or(LinuxDistro::DebianUbuntu);
-                match distro {
-                    LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => {
-                        if let Some(apt) = &pkg.apt {
-                            return Some(("apt".into(), apt.clone(), build_exec_spec("apt", apt)));
-                        }
-                    }
-                    LinuxDistro::FedoraRhel => {
-                        if let Some(dnf) = &pkg.dnf {
-                            return Some(("dnf".into(), dnf.clone(), build_exec_spec("dnf", dnf)));
-                        }
-                    }
-                    LinuxDistro::Arch => {
-                        if let Some(pacman) = &pkg.pacman {
-                            return Some((
-                                "pacman".into(),
-                                pacman.clone(),
-                                build_exec_spec("pacman", pacman),
-                            ));
-                        }
-                    }
-                }
-                if let Some(brew) = &pkg.brew {
-                    return Some(("brew".into(), brew.clone(), build_exec_spec("brew", brew)));
-                }
-            }
-        }
-
-        if let Some(uv_pkg) = &pkg.uv {
-            return Some((
-                "uv-tool".into(),
-                uv_pkg.clone(),
-                build_exec_spec("uv-tool", uv_pkg),
-            ));
-        }
-        if let Some(npm_pkg) = &pkg.npm {
-            return Some((
-                "npm-global".into(),
-                npm_pkg.clone(),
-                build_exec_spec("npm-global", npm_pkg),
-            ));
-        }
-        if let Some(cargo_pkg) = &pkg.cargo {
-            return Some((
-                "cargo".into(),
-                cargo_pkg.clone(),
-                build_exec_spec("cargo", cargo_pkg),
-            ));
-        }
-
-        None
+            _ => build_exec_spec(provider, name),
+        };
+        Some((provider.to_owned(), name.to_owned(), exec))
     }
+}
+
+fn apt_install(packages: &[&str]) -> ExecSpec {
+    let mut args = vec!["apt-get", "install", "-y", "--no-remove"];
+    args.extend_from_slice(packages);
+    if cfg!(target_os = "linux") && which::which("sudo").is_err() {
+        ExecSpec::structured("apt-get", args[1..].iter().copied())
+    } else {
+        ExecSpec::structured("sudo", args)
+    }
+}
+
+fn apt_candidate(name: &str) -> bool {
+    std::process::Command::new("apt-cache")
+        .env("LC_ALL", "C")
+        .args(["policy", "--", name])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|line| line.trim().strip_prefix("Candidate: "))
+                    .any(|version| version != "(none)")
+        })
 }
 
 /// Builds a safe structured `ExecSpec` (no shell injection or PowerShell `@` splatting bugs).
@@ -323,7 +329,14 @@ pub fn build_exec_spec(provider: &str, pkg: &str) -> ExecSpec {
             ],
         ),
         "scoop" => ExecSpec::structured("scoop", ["install", pkg]),
-        "apt" => ExecSpec::structured("sudo", ["apt-get", "install", "-y", pkg]),
+        "snap" => {
+            let mut args = vec!["snap", "install", pkg];
+            if pkg == "code" {
+                args.push("--classic");
+            }
+            ExecSpec::structured("sudo", args)
+        }
+        "apt" => apt_install(&[pkg]),
         "dnf" => ExecSpec::structured("sudo", ["dnf", "install", "-y", pkg]),
         "pacman" => ExecSpec::structured("sudo", ["pacman", "-S", "--noconfirm", "--needed", pkg]),
         "uv-tool" => ExecSpec::structured("uv", ["tool", "install", pkg]),
@@ -388,10 +401,7 @@ fn provider_native_to(provider: &str, target_os: TargetOs, distro: Option<LinuxD
     match provider {
         "brew" | "brew-cask" => target_os == TargetOs::Macos,
         "winget" | "scoop" => target_os == TargetOs::Windows,
-        "apt" => {
-            target_os == TargetOs::Linux
-                && matches!(distro, LinuxDistro::DebianUbuntu | LinuxDistro::Unknown)
-        }
+        "apt" => target_os == TargetOs::Linux && distro.uses_apt(),
         "dnf" => target_os == TargetOs::Linux && distro == LinuxDistro::FedoraRhel,
         "pacman" => target_os == TargetOs::Linux && distro == LinuxDistro::Arch,
         _ => false,
@@ -424,8 +434,10 @@ pub fn suggested_providers_for_os(target_os: TargetOs) -> &'static [&'static str
         ],
         TargetOs::Linux => &[
             "apt",
+            "snap",
             "dnf",
             "pacman",
+            "pipx",
             "brew",
             "uv-tool",
             "npm-global",
@@ -516,6 +528,12 @@ fn merge_package(dst: &mut CanonicalPackage, src: CanonicalPackage) {
     if src.apt.is_some() {
         dst.apt = src.apt;
     }
+    if src.ubuntu_apt.is_some() {
+        dst.ubuntu_apt = src.ubuntu_apt;
+    }
+    if src.snap.is_some() {
+        dst.snap = src.snap;
+    }
     if src.dnf.is_some() {
         dst.dnf = src.dnf;
     }
@@ -527,6 +545,9 @@ fn merge_package(dst: &mut CanonicalPackage, src: CanonicalPackage) {
     }
     if src.uv.is_some() {
         dst.uv = src.uv;
+    }
+    if src.pipx.is_some() {
+        dst.pipx = src.pipx;
     }
     if src.npm.is_some() {
         dst.npm = src.npm;
@@ -540,10 +561,12 @@ fn set_provider_field(pkg: &mut CanonicalPackage, provider: &str, val: String) {
         "winget" => pkg.winget = Some(val),
         "scoop" => pkg.scoop = Some(val),
         "apt" => pkg.apt = Some(val),
+        "snap" => pkg.snap = Some(val),
         "dnf" => pkg.dnf = Some(val),
         "pacman" => pkg.pacman = Some(val),
         "cargo" => pkg.cargo = Some(val),
         "uv" | "uv-tool" => pkg.uv = Some(val),
+        "pipx" => pkg.pipx = Some(val),
         "npm" | "npm-global" => pkg.npm = Some(val),
         _ => {}
     }
@@ -558,7 +581,11 @@ impl PackageTranslator for CanonicalRegistry {
         linux_distro: Option<LinuxDistro>,
         prefer_modern: bool,
     ) -> PlanStep {
-        let step_id = format!("{}:{}", item.provider, item.name);
+        let step_id = if item.provider == "mise" {
+            format!("mise:{}", item.install_spec())
+        } else {
+            format!("{}:{}", item.provider, item.name)
+        };
 
         // 0. Explicit per-item user override takes highest priority
         if let Some(ov) = item.target_overrides.get(&target_os) {
@@ -700,7 +727,32 @@ impl PackageTranslator for CanonicalRegistry {
         linux_distro: Option<LinuxDistro>,
     ) -> Option<PlanStep> {
         let pkg = self.lookup(tool_id)?;
-        let (t_prov, t_pkg, exec) = self.resolve_for_target(pkg, target_os, linux_distro, false)?;
+        let (t_prov, t_pkg, exec) = if target_os == TargetOs::Linux
+            && linux_distro == Some(LinuxDistro::Ubuntu)
+            && tool_id == "cargo"
+            && (self.rustup_installed
+                || self
+                    .lookup("rustup")
+                    .is_some_and(|p| p.ubuntu_apt.is_some()))
+        {
+            (
+                "rustup".into(),
+                "stable".into(),
+                ExecSpec::structured(
+                    "rustup",
+                    [
+                        "toolchain",
+                        "install",
+                        "stable",
+                        "--profile",
+                        "minimal",
+                        "--no-self-update",
+                    ],
+                ),
+            )
+        } else {
+            self.resolve_for_target(pkg, target_os, linux_distro, false)?
+        };
         Some(PlanStep {
             id: format!("bootstrap:{}", pkg.id),
             stage: 0,
@@ -722,6 +774,11 @@ fn build_override_step(item: &PackageItem, ov: &TargetOverride, step_id: &str) -
         Some(c) => ExecSpec::shell(c.clone()),
         None => build_exec_spec(&ov.provider, &ov.package),
     };
+    let reason = if matches!(exec, ExecSpec::Shell { .. }) {
+        "由清单指定".into()
+    } else {
+        format!("用户手动映射 ({}:{})", ov.provider, ov.package)
+    };
     PlanStep {
         id: step_id.to_string(),
         stage: item.category.dag_stage(),
@@ -733,7 +790,7 @@ fn build_override_step(item: &PackageItem, ov: &TargetOverride, step_id: &str) -
         target_package: Some(ov.package.clone()),
         exec: Some(exec),
         action: StepAction::Install,
-        reason: format!("用户手动映射 ({}:{})", ov.provider, ov.package),
+        reason,
     }
 }
 
@@ -743,6 +800,7 @@ fn translate_language_or_ide(
     prefer_modern: bool,
     step_id: &str,
 ) -> Option<PlanStep> {
+    let spec = item.install_spec();
     let (target_provider, exec, reason) = match item.provider.as_str() {
         "pyenv" | "uv-python" => {
             if prefer_modern || item.provider == "uv-python" || target_os == TargetOs::Windows {
@@ -780,14 +838,10 @@ fn translate_language_or_ide(
             }
         }
         "pip-top" => {
-            let pkg_spec = match &item.version {
-                Some(v) if !v.is_empty() => format!("{}=={}", item.name, v),
-                _ => item.name.clone(),
-            };
             if prefer_modern {
                 (
                     "uv-pip",
-                    build_exec_spec("uv-pip", &pkg_spec),
+                    build_exec_spec("uv-pip", &spec),
                     "基于依赖图去噪后的顶层 Python 包 (uv)".to_string(),
                 )
             } else {
@@ -798,22 +852,16 @@ fn translate_language_or_ide(
                 };
                 (
                     "pip",
-                    ExecSpec::structured(python_bin, ["-m", "pip", "install", &pkg_spec]),
+                    ExecSpec::structured(python_bin, ["-m", "pip", "install", &spec]),
                     "基于依赖图去噪后的顶层 Python 包 (pip)".to_string(),
                 )
             }
         }
-        "mise" => {
-            let spec = match &item.version {
-                Some(v) if !v.is_empty() => format!("{}@{v}", item.name),
-                _ => item.name.clone(),
-            };
-            (
-                "mise",
-                build_exec_spec("mise", &spec),
-                "通过 mise 安装多语言运行时".to_string(),
-            )
-        }
+        "mise" => (
+            "mise",
+            build_exec_spec("mise", &spec),
+            "通过 mise 安装多语言运行时".to_string(),
+        ),
         "nvm" | "fnm" | "volta-node" | "mise-node" => {
             if prefer_modern {
                 (
@@ -843,22 +891,22 @@ fn translate_language_or_ide(
         }
         "npm-global" => (
             "npm-global",
-            build_exec_spec("npm-global", &item.name),
+            build_exec_spec("npm-global", &spec),
             "安装全局 npm 包".to_string(),
         ),
         "pnpm-global" => (
             "pnpm-global",
-            build_exec_spec("pnpm-global", &item.name),
+            build_exec_spec("pnpm-global", &spec),
             "安装全局 pnpm 包".to_string(),
         ),
         "yarn-global" => (
             "yarn-global",
-            build_exec_spec("yarn-global", &item.name),
+            build_exec_spec("yarn-global", &spec),
             "安装全局 yarn 包".to_string(),
         ),
         "bun-global" => (
             "bun-global",
-            build_exec_spec("bun-global", &item.name),
+            build_exec_spec("bun-global", &spec),
             "安装全局 bun 包".to_string(),
         ),
         "cargo" => (
@@ -897,14 +945,14 @@ fn translate_language_or_ide(
     };
 
     Some(PlanStep {
-        id: step_id.to_string(),
+        id: step_id.to_owned(),
         stage: item.category.dag_stage(),
         category: item.category,
         source_name: item.name.clone(),
         source_provider: item.provider.clone(),
         canonical_id: item.canonical_id.clone(),
         target_provider: Some(target_provider.to_string()),
-        target_package: Some(item.name.clone()),
+        target_package: Some(spec),
         exec: Some(exec),
         action: StepAction::Install,
         reason,
@@ -925,6 +973,38 @@ mod tests {
     use super::*;
     use move_core::manifest::ItemCategory;
     use std::collections::{BTreeMap, HashSet};
+
+    #[test]
+    fn ubuntu_only_adds_available_packages_and_preserves_linuxbrew() {
+        let mut reg = CanonicalRegistry::load_embedded().unwrap();
+        let ubuntu = Some(LinuxDistro::Ubuntu);
+        let tool = |r: &CanonicalRegistry, name| {
+            r.bootstrap_tool(name, TargetOs::Linux, ubuntu)
+                .unwrap()
+                .exec
+                .unwrap()
+                .display_command()
+        };
+        assert!(tool(&reg, "rustup").contains("apt-get install"));
+        assert!(tool(&reg, "cargo").starts_with("rustup toolchain install"));
+        reg.check_ubuntu_packages(|name| matches!(name, "git-delta" | "cargo"));
+        assert!(tool(&reg, "cargo").contains("apt-get install -y --no-remove cargo"));
+        reg.rustup_installed = true;
+        assert!(tool(&reg, "cargo").starts_with("rustup toolchain install"));
+        reg.rustup_installed = false;
+        reg.check_ubuntu_packages(|name| name != "cargo");
+        assert!(reg
+            .bootstrap_tool("cargo", TargetOs::Linux, ubuntu)
+            .is_none());
+        assert!(tool(&reg, "delta").contains("apt-get install"));
+        for id in ["rustup", "dotnet"] {
+            assert!(!tool(&reg, id).contains("apt-get"));
+        }
+        reg.linuxbrew = true;
+        assert_eq!(tool(&reg, "fnm"), "brew install fnm");
+        assert_eq!(tool(&reg, "dotnet"), "brew install dotnet");
+        assert!(tool(&reg, "git").contains("apt-get install"));
+    }
 
     #[test]
     fn embedded_registry_has_unique_valid_ids() {

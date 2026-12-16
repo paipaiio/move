@@ -47,6 +47,7 @@ winget = "dandavison.delta"
 scoop = "delta"
 pacman = "git-delta"
 cargo = "git-delta"
+ubuntu_apt = "git-delta"
 
 [[package]]
 id = "ripgrep"
@@ -310,6 +311,7 @@ winget = "astral-sh.uv"
 scoop = "uv"
 pacman = "uv"
 cargo = "uv"
+pipx = "uv"
 
 [[package]]
 id = "ruff"
@@ -401,6 +403,7 @@ brew = "oven-sh/bun/bun"
 aliases = ["bun"]
 winget = "Oven-sh.Bun"
 scoop = "bun"
+npm = "bun"
 
 [[package]]
 id = "deno"
@@ -433,6 +436,7 @@ pacman = "go"
 [[package]]
 id = "rustup"
 description = "Rust toolchain installer"
+ubuntu_apt = "rustup"
 brew = "rustup"
 aliases = ["rustup-init"]
 winget = "Rustlang.Rustup"
@@ -615,6 +619,7 @@ description = "Visual Studio Code"
 brew_cask = "visual-studio-code"
 aliases = ["code", "vscode"]
 winget = "Microsoft.VisualStudioCode"
+snap = "code"
 scoop = "vscode"
 
 [[package]]
@@ -871,6 +876,7 @@ pacman = "docker-compose"
 [[package]]
 id = "dotnet"
 description = ".NET SDK"
+ubuntu_apt = "dotnet-sdk-10.0"
 brew = "dotnet"
 aliases = ["dotnet-sdk"]
 winget = "Microsoft.DotNet.SDK.9"
@@ -1051,3 +1057,13 @@ apt = "yt-dlp"
 dnf = "yt-dlp"
 pacman = "yt-dlp"
 uv = "yt-dlp"
+
+[[package]]
+id = "npm"
+description = "Node.js package manager (separate Debian/Ubuntu package)"
+apt = "npm"
+
+[[package]]
+id = "cargo"
+description = "Rust package manager (Debian/Ubuntu)"
+apt = "cargo"

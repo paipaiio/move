@@ -38,24 +38,42 @@ impl Provider for NpmGlobalProvider {
     fn scan(&self) -> Result<ScanOutput> {
         let mut out = ScanOutput::default();
         let res = run_capture("npm", &["ls", "-g", "--depth=0", "--json"])?;
-        if let Ok(parsed) = serde_json::from_str::<NpmListJson>(&res.stdout) {
-            for (name, dep) in parsed.dependencies {
-                if matches!(name.as_str(), "npm" | "corepack") {
-                    continue;
+        let mut packages = serde_json::from_str::<NpmListJson>(&res.stdout)
+            .map(|list| list.dependencies)
+            .unwrap_or_default();
+        if cfg!(target_os = "linux") {
+            if let Some(prefix) = move_core::planner::system_npm_user_prefix() {
+                if std::path::Path::new(&prefix)
+                    .join("lib/node_modules")
+                    .is_dir()
+                {
+                    let local = run_capture(
+                        "npm",
+                        &["ls", "-g", "--depth=0", "--json", "--prefix", &prefix],
+                    )?;
+                    if let Ok(list) = serde_json::from_str::<NpmListJson>(&local.stdout) {
+                        packages.extend(list.dependencies);
+                    }
                 }
-                out.items.push(PackageItem {
-                    name,
-                    canonical_id: None,
-                    provider: self.id().into(),
-                    category: self.category(),
-                    version: dep.version,
-                    meta: BTreeMap::new(),
-                    target_overrides: BTreeMap::new(),
-                    selected: true,
-                    note: None,
-                });
             }
         }
+        for (name, dep) in packages {
+            if matches!(name.as_str(), "npm" | "corepack") {
+                continue;
+            }
+            out.items.push(PackageItem {
+                name,
+                canonical_id: None,
+                provider: self.id().into(),
+                category: self.category(),
+                version: dep.version,
+                meta: BTreeMap::new(),
+                target_overrides: BTreeMap::new(),
+                selected: true,
+                note: None,
+            });
+        }
+
         Ok(out)
     }
 }

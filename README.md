@@ -51,7 +51,7 @@
 curl -fsSL https://raw.githubusercontent.com/paipaiio/move/main/install.sh | sh
 ```
 
-> 安装前会先打印安装计划并要求 `[y/N]` 确认；支持 `MOVE_INSTALL_DIR` 自定义目录、`MOVE_VERSION=v0.1.3` 指定版本、`MOVE_YES=1` 跳过确认；下载后会按 Release 中的 `SHA256SUMS.txt` 校验，不一致即中止安装。
+> 安装前会先打印安装计划并要求 `[y/N]` 确认；支持 `MOVE_INSTALL_DIR` 自定义目录、`MOVE_VERSION=v0.1.4` 指定版本、`MOVE_YES=1` 跳过确认；下载后会按 Release 中的 `SHA256SUMS.txt` 校验，不一致即中止安装。
 
 ### Windows (PowerShell)
 
@@ -132,15 +132,20 @@ note = "依赖图顶层包（已自动过滤 58 个依赖、基础包或由 cond
 # 模拟或预览面向目标系统的迁移计划（支持 --modern 开启 uv / fnm 现代工具链升级）
 move plan move-manifest.toml --target-os windows
 move plan move-manifest.toml --target-os linux --linux-distro debian --modern
+move plan move-manifest.toml --target-os linux --linux-distro ubuntu
 
 # 如果有未收录的冷门软件，在新机上自动调用原生包管理器搜索候选包并确认
 move resolve move-manifest.toml
 ```
 
-### 第三步：新机分层重建（支持干跑与断点续传）
+从其他系统预览 Ubuntu 时，按装有 APT 和 Snap 的 Ubuntu 24.04 桌面版估算。实际恢复会检查本机工具。没有 Snap 时，请先装好 VS Code 并确保终端能运行 `code`。
+
+Ubuntu 上会核对当前软件源是否提供 rustup、git-delta 和 .NET。已安装 Homebrew 时，仍可直接用它安装 fnm 等工具。缺少 uv 时先用 APT 安装 pipx，再由 pipx 安装 uv。npm 可单独安装。Move 会沿用 npm 的全局安装目录。只有系统默认目录不可写时，才会改用当前用户的 `~/.local`。你指定的目录会保留。扫描和预览只读取本地 Rust 工具链和 Cargo 安装记录，不会因为项目指定了 Rust 版本就下载工具链。正式恢复时，优先用可用的 rustup 安装稳定版工具链。没有 rustup 时，可直接安装系统软件源中的 Cargo。安装 .NET 时默认使用软件源中的 `dotnet-sdk-10.0`，具体可用版本取决于发行版和软件源。没有 Homebrew 时，Move 会给出 [nvm](https://github.com/nvm-sh/nvm#installing-and-updating) 和 [Ollama](https://docs.ollama.com/linux) 的官方安装说明，安装后重新运行即可识别。
+
+### 第三步：在新机上恢复环境
 
 ```sh
-# 先演练查看所有将执行的命令，不改动系统（留空自动读取 ~/.move/move-manifest.toml，也可传入文件或文件夹）
+# 先演练。只列计划，不执行安装，也不改写恢复进度。默认读取 ~/.move/move-manifest.toml
 move restore --dry-run
 
 # 正式重建：先做本机体检；自动跳过已安装软件和已存在的 conda 环境（执行前会再向 conda 确认一次，绝不覆盖已有环境）；
@@ -150,15 +155,21 @@ move restore --dry-run
 move restore
 move restore D:\backup -v               # 传入文件夹自动识别其中的 move-manifest.toml
 
-# 遇到网络波动或某包失败？修复后断点续跑，自动跳过已成功项
+# 解决问题后继续恢复。上次已成功且安装命令未变的项目会跳过
 move restore --resume
 ```
+
+**在脚本中使用时**，正式恢复会继续执行其余步骤。只要有安装失败、缺少工具或待手动映射的项目，结束时就会返回非零退出码。已安装和系统不兼容的跳过项不算失败。演练只报告计划安装数。
+
+在自动化环境或输出重定向时，预览和恢复会隐藏自定义命令和含私有源地址的 Conda 安装命令，详细模式也不转发这类命令的输出。重定向日志时，自定义命令仍能接收通过管道传入的内容。要查看原文，请在交互式终端运行 `move plan`。
+
+清单为顶层 Python 包、Node 全局包或 mise 运行时指定了版本时，Move 会按这个版本安装和核对。只装了其他版本时，仍会执行安装。
 
 ---
 
 ## 三栏交互式 TUI
 
-运行 `move scan --tui` 或 `move review move-manifest.toml` 后，Move 会根据终端宽度自动启用**三栏主从视图**（窄终端自动降级为两栏 + 底部详情）：
+在交互式终端运行 `move scan --tui` 或 `move review move-manifest.toml` 后，Move 会根据终端宽度自动启用**三栏主从视图**（窄终端自动降级为两栏 + 底部详情）：
 
 ```text
 ┌─ 跨平台开发环境迁移清单审查 ─────────────────────────────────────────────────────────────────────┐
@@ -166,17 +177,19 @@ move restore --resume
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌─ 资产分类 ─────────┐┌─ ● 全部项目 (98 项) ─────────────────────────┐┌─ 选中项详情 & 三平台映射 ────┐
 │ ▸ 全部项目 (92/98) ││ 选  软件包 / 版本      来源       目标       ││ 软件: ripgrep                │
-│   系统软件 (66/75) ││ [✓] ripgrep@15.1.0    brew      winget:...  ││ 版本: 15.1.0                 │
+│   系统软件 (60/66) ││ [✓] ripgrep@15.1.0    brew      winget:...  ││ 版本: 15.1.0                 │
 │   语言运行时 (2/2)  ││ [✓] fd@10.3.0         brew      winget:...  ││ 来源: brew (系统软件 / CLI)   │
 │   Python 包 (6/6)  ││ [✓] pandas@3.0.1      pip-top   pip:pandas  ││                              │
 │   Node 全局 (13/13)││ [✓] cocoapods         brew      跳过(不兼容) ││ 【三平台映射一览】            │
 │   Rust / Go (5/5)  ││ [✓] my-tool           brew      待手动映射[e]││  macos   brew:ripgrep        │
 │   IDE 插件 (3/3)   ││ ...                                         ││ ▸windows winget:BurntSushi.. │
-│                    ││                                             ││  linux   apt:ripgrep         │
+│   Conda 环境 (3/3) ││                                             ││  linux   apt:ripgrep         │
 └────────────────────┘└─────────────────────────────────────────────┘└──────────────────────────────┘
  状态  就绪：↑↓ 移动，←→/Tab/鼠标右键 切换区域，点击顶部平台标签或按 t 切换目标系统
  ↑↓ 移动  ←→/Tab/右键 切区  空格 勾选  t/点顶栏 切平台  e 手动映射  f 仅看待映射  m 现代链  s 保存  q 退出
 ```
+
+软件包和 Conda 环境都计入已选数量。可以在「Conda 环境」分类里单独勾选，也可以在「全部项目」中清空搜索和筛选，按 `n` 全部取消，再按 `s` 保存。这样恢复时也不会创建任何 Conda 环境。
 
 ### 键鼠操作速查
 
@@ -185,7 +198,7 @@ move restore --resume
 | 上下移动选项 | `↑` / `↓`、`j` / `k` 或 **鼠标滚轮** |
 | 切换焦点区域（左侧分类 ↔ 中间列表） | `←` / `→`、`h` / `l`、`Tab` 或 **鼠标右键** |
 | 勾选 / 取消勾选 | `空格` 或 **鼠标左键点击复选框 / 再次点击行** |
-| 实时模糊搜索包名 / 来源 | `/`（输入关键字，`Enter` 锁定，`Esc` 清空） |
+| 搜索包名、Conda 环境名或来源 | `/`（输入关键字，`Enter` 锁定，`Esc` 清空） |
 | 实时切换目标系统（`macos` / `windows` / `linux`） | `t` 或 **鼠标左键点击顶部黄色平台标签**（Linux 下按 `d` 切发行版） |
 | 打开「手动映射」弹窗（指定包管理器/包名/本机 `Ctrl+S` 搜候选） | `e`（或在待手动映射项上按 `Enter`） |
 | 一键只看待手动映射项（集中清理黄标） | `f` |
@@ -220,7 +233,7 @@ move restore --resume
 | **系统软件 / CLI** | Homebrew (`brew` / `brew-cask`), WinGet, Scoop, APT, DNF, Pacman | `INSTALL_RECEIPT.json` / `apt-mark showmanual` / `dnf --userinstalled` / `pacman -Qqe` |
 | **Python 生态** | `pip`, `uv tool`, `uv python`, `pipx`, `pyenv`, `conda` / `mamba` | `dist-info/METADATA` 依赖图提取顶层包；Conda 导出 `--from-history` |
 | **Node.js 生态** | `fnm`, `nvm`, `volta`, `npm`, `pnpm`, `yarn`, `bun` | 运行时版本 + `--depth=0` 全局 CLI 包 |
-| **多语言 / Rust / Go** | `mise`, `cargo install`, `$GOPATH/bin` | `mise ls` + `cargo install --list` + `go version -m` 反查模块路径 |
+| **多语言 / Rust / Go** | `mise`, `cargo install`, `$GOPATH/bin` | 读取 `mise ls` 和 Cargo 的 `.crates.toml` 安装记录，用 `go version -m` 反查模块路径 |
 | **IDE & 仓库巡检** | VS Code, Cursor, Windsurf, Git 工作区 | `--list-extensions` + 巡检本地未提交 / 未推送的脏仓库 |
 
 ---
@@ -259,7 +272,9 @@ Windows 的 CMD 和 PowerShell 内置了 `move` 命令。使用 `install.ps1` �
 <details>
 <summary><b>3. 新机恢复到一半断网或某个包安装失败怎么办？</b></summary>
 
-Move 在恢复过程中遇到单个包失败不会中断其他步骤，并会把每一步的执行结果持久化到 `.move-state.json`。修好网络或代理后，直接运行 `move restore move-manifest.toml --resume` 即可只重跑失败与未执行项。
+Move 会继续执行其余步骤，默认把进度保存在 `~/.move/state.json`。修好网络或代理后，运行 `move restore move-manifest.toml --resume`。续传时会核对清单路径和每一步的实际安装命令，版本或参数变化导致命令改变时会重新执行。使用过 `--state` 或 `--modern` 时，续传也请带上相同选项。
+
+每一步开始前，Move 都会先保存进度。写入失败时，这一步不会执行。如果进度文件损坏，或上次中断时没能记下执行结果，续传会暂停。请先核对最后一项是否已完成，避免重复修改配置。
 
 </details>
 
@@ -297,6 +312,7 @@ cargo = "ripgrep"
 
 - **v0.1（已发布）**：零依赖跨平台单文件 CLI + 三栏自适应 TUI + Python 依赖图去噪 + 跨 OS 映射引擎 + DAG 断点续传 + 全平台 GitHub Actions 自动发布
 - **v0.1.1 – v0.1.3（已发布）**：并行扫描、`restore` 幂等跳过已安装包、`-v` 实时日志、TUI `/` 搜索与弹窗内搜索本地候选包、Linux 发行版预览切换、`move update` 自更新；恢复前体检、自动先装缺少的工具、固定版本 Python 跨系统保版本、conda 包去噪、自定义命令执行前完整列出、安装与更新强制 SHA256 校验
+- **v0.1.4** 续传会核对版本和安装命令，恢复未完成会返回非零退出码，演练单独统计。可在清单里勾选 Conda 环境，Ubuntu 会优先补装依赖工具。
 - **v0.2（规划中）**：
   - Dotfiles、国内镜像源（`pip`/`npm`/`cargo`/`go`）与 AI 工具配置（MCP / Skills / Ollama）扫描迁移
   - `age` 端到端加密敏感凭证（`.ssh` / `.env`）与局域网 P2P 配对码直传（`move send` / `move receive`）

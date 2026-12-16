@@ -7,8 +7,8 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use move_core::manifest::{ItemCategory, MoveManifest, TargetOverride};
-use move_core::planner::{PackageTranslator, StepAction};
+use move_core::manifest::{ItemCategory, MoveManifest, PackageItem, TargetOverride};
+use move_core::planner::{PackageTranslator, PlanStep, StepAction};
 use move_core::platform::{LinuxDistro, TargetOs};
 use move_registry::{
     build_install_command, search_local_candidates, suggested_providers_for_os, CanonicalRegistry,
@@ -21,7 +21,7 @@ use ratatui::widgets::{
     Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
 };
 use ratatui::{Frame, Terminal};
-use std::io;
+use std::io::{self, IsTerminal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiOutcome {
@@ -39,6 +39,7 @@ enum ActivePane {
 enum CategoryFilter {
     All,
     Category(ItemCategory),
+    Conda,
 }
 
 impl CategoryFilter {
@@ -48,6 +49,7 @@ impl CategoryFilter {
             Self::Category(ItemCategory::SystemPackage),
             Self::Category(ItemCategory::Runtime),
             Self::Category(ItemCategory::PythonPackage),
+            Self::Conda,
             Self::Category(ItemCategory::NodePackage),
             Self::Category(ItemCategory::LangTool),
             Self::Category(ItemCategory::IdeExtension),
@@ -57,7 +59,30 @@ impl CategoryFilter {
     fn label(&self) -> &'static str {
         match self {
             Self::All => "全部项目",
+            Self::Conda => "Conda 环境",
             Self::Category(c) => c.display_name(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    Package(usize),
+    Conda(usize),
+}
+
+impl Entry {
+    fn selected(self, manifest: &MoveManifest) -> bool {
+        match self {
+            Self::Package(i) => manifest.items[i].selected,
+            Self::Conda(i) => manifest.conda_envs[i].selected,
+        }
+    }
+
+    fn set_selected(self, manifest: &mut MoveManifest, value: bool) {
+        match self {
+            Self::Package(i) => manifest.items[i].selected = value,
+            Self::Conda(i) => manifest.conda_envs[i].selected = value,
         }
     }
 }
@@ -101,7 +126,7 @@ impl<'a> TuiState<'a> {
         cat_state.select(Some(0));
 
         let mut table_state = TableState::default();
-        if !manifest.items.is_empty() {
+        if manifest.total_count() > 0 {
             table_state.select(Some(0));
         }
 
@@ -151,86 +176,73 @@ impl<'a> TuiState<'a> {
 
     fn linux_distro_label(&self) -> &'static str {
         match self.preview_linux_distro {
+            LinuxDistro::Ubuntu => "ubuntu",
             LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => "debian/apt",
             LinuxDistro::FedoraRhel => "fedora/dnf",
             LinuxDistro::Arch => "arch/pacman",
         }
     }
 
-    fn filtered_indices(&self) -> Vec<usize> {
-        let filter = self.current_filter();
-        let query = self.search_query.trim().to_ascii_lowercase();
-        self.manifest
+    fn entries(&self, filter: CategoryFilter) -> impl Iterator<Item = Entry> + '_ {
+        let packages = self
+            .manifest
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| {
-                let cat_ok = match filter {
-                    CategoryFilter::All => true,
-                    CategoryFilter::Category(c) => item.category == c,
-                };
-                if !cat_ok {
-                    return false;
+            .filter_map(move |(i, item)| {
+                (filter == CategoryFilter::All || filter == CategoryFilter::Category(item.category))
+                    .then_some(Entry::Package(i))
+            });
+        let envs = match filter {
+            CategoryFilter::All | CategoryFilter::Conda => self.manifest.conda_envs.len(),
+            _ => 0,
+        };
+        packages.chain((0..envs).map(Entry::Conda))
+    }
+
+    fn preview(&self, item: &PackageItem, os: TargetOs) -> PlanStep {
+        self.registry.translate(
+            item,
+            self.manifest.source.os,
+            os,
+            Some(self.preview_linux_distro),
+            self.prefer_modern,
+        )
+    }
+
+    fn needs_mapping(&self, item: &PackageItem) -> bool {
+        self.preview(item, self.preview_target_os).action == StepAction::NeedsManualReview
+    }
+
+    fn filtered_indices(&self) -> Vec<Entry> {
+        let query = self.search_query.trim().to_ascii_lowercase();
+        let matches = |s: &str| query.is_empty() || s.to_ascii_lowercase().contains(&query);
+        self.entries(self.current_filter())
+            .filter(|entry| match *entry {
+                Entry::Conda(i) => {
+                    !self.only_manual_review
+                        && (matches(&self.manifest.conda_envs[i].name) || matches("conda-env"))
                 }
-                if !query.is_empty() {
-                    let hay_name = item.name.to_ascii_lowercase();
-                    let hay_prov = item.provider.to_ascii_lowercase();
-                    if !hay_name.contains(&query) && !hay_prov.contains(&query) {
-                        return false;
-                    }
-                }
-                if self.only_manual_review {
-                    let step = self.registry.translate(
-                        item,
-                        self.manifest.source.os,
-                        self.preview_target_os,
-                        Some(self.preview_linux_distro),
-                        self.prefer_modern,
-                    );
-                    step.action == StepAction::NeedsManualReview
-                } else {
-                    true
+                Entry::Package(i) => {
+                    let item = &self.manifest.items[i];
+                    (matches(&item.name) || matches(&item.provider))
+                        && (!self.only_manual_review || self.needs_mapping(item))
                 }
             })
-            .map(|(idx, _)| idx)
             .collect()
     }
 
     fn count_for_filter(&self, filter: CategoryFilter) -> (usize, usize) {
-        let mut selected = 0;
-        let mut total = 0;
-        for item in &self.manifest.items {
-            let matches = match filter {
-                CategoryFilter::All => true,
-                CategoryFilter::Category(c) => item.category == c,
-            };
-            if matches {
-                total += 1;
-                if item.selected {
-                    selected += 1;
-                }
-            }
-        }
-        (selected, total)
+        self.entries(filter).fold((0, 0), |(selected, total), e| {
+            (selected + usize::from(e.selected(self.manifest)), total + 1)
+        })
     }
 
     fn manual_review_count(&self) -> usize {
         self.manifest
             .items
             .iter()
-            .filter(|i| i.selected)
-            .filter(|item| {
-                self.registry
-                    .translate(
-                        item,
-                        self.manifest.source.os,
-                        self.preview_target_os,
-                        Some(self.preview_linux_distro),
-                        self.prefer_modern,
-                    )
-                    .action
-                    == StepAction::NeedsManualReview
-            })
+            .filter(|item| item.selected && self.needs_mapping(item))
             .count()
     }
 
@@ -263,15 +275,15 @@ impl<'a> TuiState<'a> {
         self.table_state.select(Some(next));
     }
 
-    fn selected_real_item_idx(&self) -> Option<usize> {
+    fn selected_entry(&self) -> Option<Entry> {
         let indices = self.filtered_indices();
         let pos = self.table_state.selected()?;
         indices.get(pos).copied()
     }
 
     fn toggle_current_item(&mut self) {
-        if let Some(real_idx) = self.selected_real_item_idx() {
-            self.manifest.items[real_idx].selected = !self.manifest.items[real_idx].selected;
+        if let Some(entry) = self.selected_entry() {
+            entry.set_selected(self.manifest, !entry.selected(self.manifest));
             self.dirty = true;
         }
     }
@@ -281,9 +293,9 @@ impl<'a> TuiState<'a> {
         if indices.is_empty() {
             return;
         }
-        let all_selected = indices.iter().all(|&i| self.manifest.items[i].selected);
+        let all_selected = indices.iter().all(|entry| entry.selected(self.manifest));
         for idx in indices {
-            self.manifest.items[idx].selected = !all_selected;
+            idx.set_selected(self.manifest, !all_selected);
         }
         self.dirty = true;
     }
@@ -294,7 +306,7 @@ impl<'a> TuiState<'a> {
             self.dirty = true;
         }
         for idx in indices {
-            self.manifest.items[idx].selected = value;
+            idx.set_selected(self.manifest, value);
         }
     }
 
@@ -322,7 +334,8 @@ impl<'a> TuiState<'a> {
             self.preview_target_os = TargetOs::Linux;
         } else {
             self.preview_linux_distro = match self.preview_linux_distro {
-                LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => LinuxDistro::FedoraRhel,
+                LinuxDistro::DebianUbuntu | LinuxDistro::Unknown => LinuxDistro::Ubuntu,
+                LinuxDistro::Ubuntu => LinuxDistro::FedoraRhel,
                 LinuxDistro::FedoraRhel => LinuxDistro::Arch,
                 LinuxDistro::Arch => LinuxDistro::DebianUbuntu,
             };
@@ -336,8 +349,13 @@ impl<'a> TuiState<'a> {
     }
 
     fn open_mapping_modal(&mut self) {
-        let Some(real_idx) = self.selected_real_item_idx() else {
-            return;
+        let real_idx = match self.selected_entry() {
+            Some(Entry::Package(idx)) => idx,
+            Some(Entry::Conda(_)) => {
+                self.status_msg = "Conda 环境按原名恢复，无需手动映射。按空格选择是否迁移。".into();
+                return;
+            }
+            None => return,
         };
         let providers: Vec<String> = suggested_providers_for_os(self.preview_target_os)
             .iter()
@@ -442,6 +460,10 @@ pub fn run_scan_tui(
     manifest: &mut MoveManifest,
     registry: &mut CanonicalRegistry,
 ) -> Result<TuiOutcome> {
+    anyhow::ensure!(
+        io::stdin().is_terminal() && move_core::runner::interactive_output(),
+        "请在交互式终端中审阅清单。输出重定向或自动化运行时，请用 `move plan` 查看计划。"
+    );
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -570,7 +592,7 @@ fn handle_main_key(state: &mut TuiState<'_>, key: KeyEvent) -> Option<TuiOutcome
         KeyCode::Char('/') => {
             state.search_active = true;
             state.active_pane = ActivePane::Items;
-            state.status_msg = "搜索模式：输入包名或来源关键字，Enter 确认，Esc 清空".into();
+            state.status_msg = "搜索名称或来源，Enter 确认，Esc 清空".into();
         }
 
         // Horizontal keys / Tab switch focus between Left Categories and Middle Items
@@ -607,22 +629,12 @@ fn handle_main_key(state: &mut TuiState<'_>, key: KeyEvent) -> Option<TuiOutcome
                 state.active_pane = ActivePane::Items;
                 state.clamp_item_selection();
             }
-            ActivePane::Items => {
-                if let Some(real_idx) = state.selected_real_item_idx() {
-                    let step = state.registry.translate(
-                        &state.manifest.items[real_idx],
-                        state.manifest.source.os,
-                        state.preview_target_os,
-                        Some(state.preview_linux_distro),
-                        state.prefer_modern,
-                    );
-                    if step.action == StepAction::NeedsManualReview {
-                        state.open_mapping_modal();
-                    } else {
-                        state.toggle_current_item();
-                    }
+            ActivePane::Items => match state.selected_entry() {
+                Some(Entry::Package(i)) if state.needs_mapping(&state.manifest.items[i]) => {
+                    state.open_mapping_modal()
                 }
-            }
+                _ => state.toggle_current_item(),
+            },
         },
 
         KeyCode::Char(' ') => match state.active_pane {
@@ -670,7 +682,7 @@ fn handle_mouse(state: &mut TuiState<'_>, mouse: MouseEvent) {
             state.toggle_active_pane();
             state.status_msg = match state.active_pane {
                 ActivePane::Categories => "鼠标右键已切换焦点 -> 左侧「资产分类」".into(),
-                ActivePane::Items => "鼠标右键已切换焦点 -> 中间「软件包列表」".into(),
+                ActivePane::Items => "鼠标右键已切换焦点 -> 中间「项目列表」".into(),
             };
         }
         MouseEventKind::Down(MouseButton::Left) => {
@@ -895,7 +907,7 @@ fn draw_ui(f: &mut Frame, state: &mut TuiState<'_>) {
 
 fn draw_header(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
     let selected = state.manifest.selected_count();
-    let total = state.manifest.items.len();
+    let total = state.manifest.total_count();
     let review_cnt = state.manual_review_count();
 
     let target_label = if state.preview_target_os == TargetOs::Linux {
@@ -1020,7 +1032,7 @@ fn draw_items_table(f: &mut Frame, area: Rect, state: &mut TuiState<'_>) {
 
     let header = Row::new(vec![
         Cell::from("选"),
-        Cell::from("软件包 / 版本"),
+        Cell::from("名称 / 版本"),
         Cell::from("来源"),
         Cell::from(format!("目标 ({})", state.preview_target_os)),
     ])
@@ -1030,34 +1042,51 @@ fn draw_items_table(f: &mut Frame, area: Rect, state: &mut TuiState<'_>) {
             .add_modifier(Modifier::BOLD),
     );
 
+    let manifest = &*state.manifest;
     let rows: Vec<Row> = indices
         .iter()
-        .map(|&idx| {
-            let item = &state.manifest.items[idx];
-            let step = state.registry.translate(
-                item,
-                state.manifest.source.os,
-                state.preview_target_os,
-                Some(state.preview_linux_distro),
-                state.prefer_modern,
-            );
-
-            let check_cell = if item.selected {
+        .map(|&entry| {
+            let selected = entry.selected(manifest);
+            let check_cell = if selected {
                 Cell::from("[✓]").style(Style::default().fg(Color::Green))
             } else {
                 Cell::from("[ ]").style(Style::default().fg(Color::DarkGray))
             };
+            let name_style = Style::default().fg(if selected {
+                Color::White
+            } else {
+                Color::DarkGray
+            });
+            let idx = match entry {
+                Entry::Conda(i) => {
+                    let env = &manifest.conda_envs[i];
+                    return Row::new(vec![
+                        check_cell,
+                        Cell::from(env.name.as_str()).style(name_style),
+                        Cell::from("Conda").style(Style::default().fg(Color::Magenta)),
+                        Cell::from(if selected {
+                            "按原名恢复"
+                        } else {
+                            "不迁移"
+                        })
+                        .style(Style::default().fg(if selected {
+                            Color::Cyan
+                        } else {
+                            Color::DarkGray
+                        })),
+                    ]);
+                }
+                Entry::Package(i) => i,
+            };
+            let item = &manifest.items[idx];
+            let step = state.preview(item, state.preview_target_os);
 
             let ver = item
                 .version
                 .as_deref()
                 .map(|v| format!("@{v}"))
                 .unwrap_or_default();
-            let name_cell = Cell::from(format!("{}{}", item.name, ver)).style(if item.selected {
-                Style::default().fg(Color::White)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            });
+            let name_cell = Cell::from(format!("{}{}", item.name, ver)).style(name_style);
 
             let src_cell =
                 Cell::from(item.provider.as_str()).style(Style::default().fg(Color::Magenta));
@@ -1130,15 +1159,33 @@ fn draw_items_table(f: &mut Frame, area: Rect, state: &mut TuiState<'_>) {
 }
 
 fn draw_inspector(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
-    let lines: Vec<Line> = if let Some(idx) = state.selected_real_item_idx() {
+    let entry = state.selected_entry();
+    let lines: Vec<Line> = if let Some(Entry::Conda(i)) = entry {
+        let env = &state.manifest.conda_envs[i];
+        let status = if env.selected {
+            "将迁移"
+        } else {
+            "不迁移"
+        };
+        let mut out = vec![
+            Line::styled(
+                format!("Conda 环境  {}  ·  {status}", env.name),
+                Style::default().fg(Color::Cyan),
+            ),
+            Line::raw("新机已有同名环境时保留原环境。"),
+        ];
+        if !env.channels.is_empty() {
+            out.push(Line::raw(format!("软件源  {}", env.channels.join(", "))));
+        }
+        out.push(Line::raw(format!(
+            "依赖（{}）  {}",
+            env.dependencies.len(),
+            env.dependencies.join(", ")
+        )));
+        out
+    } else if let Some(Entry::Package(idx)) = entry {
         let item = &state.manifest.items[idx];
-        let active_step = state.registry.translate(
-            item,
-            state.manifest.source.os,
-            state.preview_target_os,
-            Some(state.preview_linux_distro),
-            state.prefer_modern,
-        );
+        let active_step = state.preview(item, state.preview_target_os);
 
         let mut out = vec![
             Line::from(vec![
@@ -1177,13 +1224,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
         ];
 
         for os in [TargetOs::Macos, TargetOs::Windows, TargetOs::Linux] {
-            let step = state.registry.translate(
-                item,
-                state.manifest.source.os,
-                os,
-                Some(state.preview_linux_distro),
-                state.prefer_modern,
-            );
+            let step = state.preview(item, os);
             let marker = if os == state.preview_target_os {
                 "▸ "
             } else {
@@ -1256,7 +1297,11 @@ fn draw_inspector(f: &mut Frame, area: Rect, state: &TuiState<'_>) {
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray))
-            .title(" 选中项详情 & 三平台映射 "),
+            .title(if matches!(entry, Some(Entry::Conda(_))) {
+                " 环境详情 "
+            } else {
+                " 选中项详情 & 三平台映射 "
+            }),
     );
     f.render_widget(inspector, area);
 }
@@ -1341,7 +1386,7 @@ fn draw_help_modal(f: &mut Frame) {
                 .add_modifier(Modifier::BOLD),
         ),
         Line::raw("  ↑/↓ 或 j/k / 滚轮       在当前聚焦面板内上下移动"),
-        Line::raw("  ←/→、h/l、Tab、右键      在「资产分类」与「软件包列表」间切换焦点"),
+        Line::raw("  ←/→、h/l、Tab、右键      在「资产分类」与「项目列表」间切换焦点"),
         Line::raw("  鼠标左键                 直接点选分类或包（点复选框/双击勾选）"),
         Line::raw(""),
         Line::styled(
@@ -1351,9 +1396,11 @@ fn draw_help_modal(f: &mut Frame) {
                 .add_modifier(Modifier::BOLD),
         ),
         Line::raw("  空格 / a / n             勾选当前项 / 当前视图全选 / 全不选"),
-        Line::raw("  /                        按包名或来源实时模糊搜索（Esc 清空）"),
+        Line::raw("  /                        按软件名、环境名或来源搜索（Esc 清空）"),
         Line::raw("  t 或点击顶部黄色标签      切换预览目标系统（macos / windows / linux）"),
-        Line::raw("  d                        切换 Linux 发行版预览（debian / fedora / arch）"),
+        Line::raw(
+            "  d                        切换 Linux 发行版预览（debian / ubuntu / fedora / arch）",
+        ),
         Line::raw("  f / m                    仅看待手动映射项 / 切换现代工具链（uv / fnm）"),
         Line::raw("  e (或待映射项按 Enter)    打开手动映射弹窗（内支持 Ctrl+S 搜候选）"),
         Line::raw("  s / q                    保存清单并退出 / 退出（有改动会防误退提醒）"),
@@ -1552,4 +1599,98 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
         .split(vertical[1]);
 
     horizontal[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use move_core::planner::build_plan_with;
+    use ratatui::backend::TestBackend;
+    use std::path::Path;
+
+    fn fixture() -> MoveManifest {
+        MoveManifest::load_toml(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../move-registry/tests/fixtures/mac-old-machine.toml"),
+        )
+        .unwrap()
+    }
+
+    fn key(state: &mut TuiState<'_>, c: char) {
+        handle_main_key(state, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn deselecting_everything_includes_conda_and_its_bootstrap() {
+        let mut manifest = fixture();
+        let mut registry = CanonicalRegistry::load_embedded().unwrap();
+        let mut ui = TuiState::new(&mut manifest, &mut registry);
+        let total = ui.manifest.items.len() + ui.manifest.conda_envs.len();
+        assert_eq!(ui.count_for_filter(CategoryFilter::All), (total, total));
+        key(&mut ui, 'n');
+        assert!(!ui.manifest.conda_envs[0].selected);
+        assert_eq!(ui.manifest.selected_count(), 0);
+        let plan = build_plan_with(
+            ui.manifest,
+            TargetOs::Windows,
+            None,
+            false,
+            ui.registry,
+            &|_| false,
+            true,
+        );
+        assert!(plan.steps.is_empty());
+        key(&mut ui, 'a');
+        assert_eq!(ui.manifest.selected_count(), total);
+        ui.search_query = "conda".into();
+        ui.clamp_item_selection();
+        key(&mut ui, 'n');
+        assert_eq!(ui.manifest.selected_count(), total - 1);
+        assert!(!ui.manifest.conda_envs[0].selected);
+        assert!(ui.manifest.items.iter().all(|p| p.selected));
+        key(&mut ui, 'f');
+        assert!(ui.filtered_indices().is_empty());
+    }
+
+    #[test]
+    fn conda_only_manifest_supports_both_layouts_and_mouse() {
+        let mut manifest = fixture();
+        manifest.items.clear();
+        let mut registry = CanonicalRegistry::load_embedded().unwrap();
+        let mut ui = TuiState::new(&mut manifest, &mut registry);
+        for width in [92, 150] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 28)).unwrap();
+            terminal.draw(|f| draw_ui(f, &mut ui)).unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                text.replace(' ', "").contains("Conda环境")
+                    && text.contains("ml")
+                    && text.contains("1/1"),
+                "{text}"
+            );
+        }
+        key(&mut ui, 'e');
+        assert!(ui.modal.is_none());
+        key(&mut ui, ' ');
+        assert!(!ui.manifest.conda_envs[0].selected);
+        handle_main_key(&mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(ui.manifest.conda_envs[0].selected);
+        let area = ui.middle_area;
+        handle_mouse(
+            &mut ui,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: area.x + 2,
+                row: area.y + 2,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(!ui.manifest.conda_envs[0].selected);
+    }
 }

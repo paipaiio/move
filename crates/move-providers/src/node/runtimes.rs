@@ -103,16 +103,18 @@ pub fn is_package_manager_path(path: &str) -> bool {
         || p.contains("/winget/")
 }
 
+pub(crate) fn nvm_dirs() -> impl Iterator<Item = std::path::PathBuf> {
+    std::env::var_os("NVM_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .into_iter()
+        .chain(dirs::home_dir().map(|home| home.join(".nvm")))
+}
+
 fn nvm_versions_dir() -> Option<std::path::PathBuf> {
-    if let Ok(nvm_dir) = std::env::var("NVM_DIR") {
-        let p = std::path::PathBuf::from(nvm_dir)
-            .join("versions")
-            .join("node");
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    dirs::home_dir().map(|h| h.join(".nvm").join("versions").join("node"))
+    nvm_dirs()
+        .map(|dir| dir.join("versions").join("node"))
+        .find(|p| p.is_dir())
 }
 
 fn extract_semver_token(s: &str) -> Option<String> {

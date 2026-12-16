@@ -85,6 +85,22 @@ fn default_true() -> bool {
     true
 }
 
+impl PackageItem {
+    /// Keep the package spec in the installed index identical to the one we install.
+    pub fn install_spec(&self) -> String {
+        match (
+            self.provider.as_str(),
+            self.version.as_deref().filter(|v| !v.is_empty()),
+        ) {
+            ("pip-top", Some(v)) => format!("{}=={v}", self.name),
+            ("mise" | "npm-global" | "pnpm-global" | "yarn-global" | "bun-global", Some(v)) => {
+                format!("{}@{v}", self.name)
+            }
+            _ => self.name.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CondaEnvSpec {
     pub name: String,
@@ -154,8 +170,13 @@ impl MoveManifest {
         Ok(manifest)
     }
 
+    pub fn total_count(&self) -> usize {
+        self.items.len() + self.conda_envs.len()
+    }
+
     pub fn selected_count(&self) -> usize {
         self.items.iter().filter(|i| i.selected).count()
+            + self.conda_envs.iter().filter(|env| env.selected).count()
     }
 }
 
@@ -214,5 +235,17 @@ unpushed_commits = 2
             );
         }
         assert!(saved.contains("ripgrep"));
+    }
+
+    #[test]
+    fn ubuntu_manifests_keep_the_schema_one_distribution_name() {
+        use crate::platform::{HostInfo, LinuxDistro, TargetOs};
+        let mut source = HostInfo::current();
+        source.os = TargetOs::Linux;
+        source.linux_distro = Some(LinuxDistro::Ubuntu);
+        let manifest = MoveManifest::new(source);
+        let text = toml::to_string(&manifest).unwrap();
+        assert!(text.contains("linux_distro = \"debianubuntu\""));
+        assert_eq!(manifest.source.linux_distro, Some(LinuxDistro::Ubuntu));
     }
 }
