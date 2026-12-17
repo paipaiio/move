@@ -90,7 +90,7 @@ enum Commands {
         modern: bool,
     },
 
-    /// 在新机器上按 DAG 阶段重建环境（安装前需 y 确认，支持 --yes / --dry-run / --resume / --verbose）
+    /// 在新机器上恢复环境，安装前会请你确认
     Restore {
         /// 清单文件或文件夹路径（可选，默认 ~/.move/move-manifest.toml）
         manifest: Option<PathBuf>,
@@ -107,7 +107,11 @@ enum Commands {
         #[arg(long)]
         resume: bool,
 
-        /// 实时输出每个包管理器的安装日志
+        /// 无人值守。需授权的安装可用 --resume 补装，自定义命令请单独恢复
+        #[arg(long)]
+        unattended: bool,
+
+        /// 显示详细安装信息
         #[arg(short, long)]
         verbose: bool,
 
@@ -140,7 +144,7 @@ enum Commands {
         #[arg(long)]
         check: bool,
 
-        /// 指定更新到某个版本标签（例如 v0.1.5）
+        /// 指定更新到某个版本标签（例如 v0.1.6）
         #[arg(long)]
         version: Option<String>,
 
@@ -185,6 +189,7 @@ fn main() -> Result<()> {
             yes,
             dry_run,
             resume,
+            unattended,
             verbose,
             no_skip_installed,
             modern,
@@ -195,6 +200,7 @@ fn main() -> Result<()> {
             yes,
             dry_run,
             resume,
+            unattended,
             verbose,
             no_skip_installed,
             modern,
@@ -638,7 +644,7 @@ fn cmd_plan(
     }
 
     print_plan_summary(&plan);
-    print_custom_commands(&plan);
+    print_custom_commands(&plan, false);
 
     if plan.count_by_action(StepAction::NeedsManualReview) > 0 {
         println!(
@@ -727,6 +733,7 @@ fn cmd_restore(
     yes: bool,
     dry_run: bool,
     resume: bool,
+    unattended: bool,
     verbose: bool,
     no_skip_installed: bool,
     modern: bool,
@@ -787,6 +794,7 @@ fn cmd_restore(
 
     print_plan_summary(&plan);
 
+    let custom_count = print_custom_commands(&plan, unattended);
     if missing_tool > 0 {
         println!("\n{}", "【缺少工具，本次跳过】".red().bold());
         let mut seen = std::collections::BTreeSet::new();
@@ -802,7 +810,9 @@ fn cmd_restore(
         for reason in seen {
             println!("    - {}", reason.yellow());
         }
-        println!("  装好工具后，再次运行 `{}` 即可补装。", retry.yellow());
+        if custom_count == 0 {
+            println!("  装好工具后，再次运行 `{}` 即可补装。", retry.yellow());
+        }
     }
 
     if manual_review > 0 {
@@ -812,11 +822,14 @@ fn cmd_restore(
         );
     }
 
-    let custom_count = print_custom_commands(&plan);
+    if unattended {
+        println!("\n无人值守模式会跳过需要密码的 Homebrew 和 sudo 安装，也不会运行自定义命令。");
+        println!("请保持电脑唤醒并联网。第三方安装程序仍可能弹窗。");
+    }
 
     if to_install == 0 && !dry_run {
         if missing_tool > 0 || manual_review > 0 {
-            return restore_result(0, missing_tool, manual_review);
+            return restore_result(0, missing_tool, manual_review, 0);
         } else {
             println!(
                 "\n{} 所有可安装项目均已就绪，无需执行安装。",
@@ -834,20 +847,35 @@ fn cmd_restore(
         );
     }
 
-    if !dry_run && custom_count > 0 && !io::stdin().is_terminal() {
+    if !dry_run && custom_count > 0 {
+        println!("自定义命令如需读入备份，请先取消勾选，之后单独恢复并重新提供备份。");
+    }
+    let mut has_backup_input = false;
+    if !dry_run && !unattended && custom_count > 0 && !io::stdin().is_terminal() {
         anyhow::ensure!(
             yes,
             "清单含自定义命令。请先用 move plan 核对内容，再用 move restore -y 单独恢复接收配置的命令。"
         );
+        has_backup_input = has_redirected_input()?;
         anyhow::ensure!(
-            to_install == 1 || !has_redirected_input()?,
+            to_install == 1 || !has_backup_input,
             "多项安装不能共用一份输入。请只勾选接收配置的自定义命令，单独恢复。"
         );
     }
 
     if !dry_run && !yes {
         println!();
-        let question = if resume {
+        let question = if unattended {
+            anyhow::ensure!(
+                io::stdin().is_terminal(),
+                "请先核对清单。在非交互终端进行无人值守恢复时，请加 -y 确认安装。"
+            );
+            if resume {
+                "确认继续无人值守恢复？安装内容未变的成功项会跳过。".to_string()
+            } else {
+                "确认开始无人值守恢复？".to_string()
+            }
+        } else if resume {
             "确认继续恢复？安装内容未变的成功项会跳过。".to_string()
         } else if custom_count == 0 {
             format!("确认安装这 {to_install} 项？")
@@ -865,6 +893,10 @@ fn cmd_restore(
 
     println!();
     let manifest_str = manifest_path.to_string_lossy().to_string();
+    #[cfg(unix)]
+    if unattended && !dry_run {
+        move_core::runner::forward_install_interrupts()?;
+    }
     let summary = execute_plan(
         &plan,
         &manifest_str,
@@ -872,6 +904,8 @@ fn cmd_restore(
         ExecuteOptions {
             dry_run,
             resume,
+            unattended,
+            has_backup_input,
             verbose,
         },
         |idx, total, name, status, detail| match status {
@@ -883,6 +917,8 @@ fn cmd_restore(
                         name.bold(),
                         printable(detail.unwrap_or("")).dimmed()
                     );
+                } else if unattended {
+                    println!("  [{idx}/{total}] {} 正在安装 {name}", "⏳".cyan());
                 } else {
                     print!(
                         "  [{idx}/{total}] {} 正在安装 {:<24} ... ",
@@ -901,14 +937,14 @@ fn cmd_restore(
                 );
             }
             StepStatus::Succeeded => {
-                if verbose {
+                if verbose || unattended {
                     println!("  [{idx}/{total}] {} {} 安装完成", "✓".green(), name);
                 } else {
                     println!("{}", "成功 ✓".green());
                 }
             }
             StepStatus::Failed => {
-                if verbose {
+                if verbose || unattended {
                     println!(
                         "  [{idx}/{total}] {} {} 失败: {}",
                         "✗".red(),
@@ -945,27 +981,60 @@ fn cmd_restore(
     if summary.resumed_skipped > 0 {
         println!("  断点续传跳过: {}", summary.resumed_skipped.cyan());
     }
-    println!("  其他跳过: {}", summary.skipped.dimmed());
+    if summary.skipped > 0 {
+        println!("  其他跳过: {}", summary.skipped.dimmed());
+    }
 
     if !summary.failures.is_empty() {
         println!("\n{}", "【失败项明细】".red().bold());
         for (name, err) in &summary.failures {
             println!("  ✗ {name}: {err}");
         }
-        println!("\n提示: 解决问题后，运行 `{}` 继续恢复。", retry.yellow());
+    }
+    if !summary.deferred.is_empty() {
+        println!(
+            "\n{}",
+            format!("【留待补装】共 {} 项", summary.deferred.len())
+                .yellow()
+                .bold()
+        );
+        for (name, reason) in &summary.deferred {
+            println!("  ↷ {name}  {reason}");
+        }
+    }
+    if !dry_run && (!summary.failures.is_empty() || !summary.deferred.is_empty()) {
+        if custom_count > 0 {
+            println!(
+                "\n补装软件或授权前，请先用 move review 取消勾选自定义命令，再运行 `{}`。",
+                retry.yellow()
+            );
+            println!("恢复自定义命令时，请单独勾选一条并核对内容。无需输入的命令请不加 --resume，另用 --state 指定新的进度文件。");
+            println!(
+                "如需读入配置，请检查备份有效后重新提供备份，例如 `{} -y < backup.conf`。",
+                retry.yellow()
+            );
+        } else {
+            println!("\n核对上述项目后，运行 `{}` 继续恢复。", retry.yellow());
+        }
     }
 
     if dry_run {
         return Ok(());
     }
-    restore_result(summary.failed, missing_tool, manual_review)
+    restore_result(
+        summary.failed,
+        missing_tool,
+        manual_review,
+        summary.deferred.len(),
+    )
 }
 
-fn restore_result(failed: usize, missing: usize, manual: usize) -> Result<()> {
+fn restore_result(failed: usize, missing: usize, manual: usize, deferred: usize) -> Result<()> {
     let problems = [
         (failed, "安装失败"),
         (missing, "缺少工具"),
         (manual, "待手动映射"),
+        (deferred, "留待补装"),
     ]
     .into_iter()
     .filter(|(count, _)| *count > 0)
@@ -1009,7 +1078,7 @@ fn print_preflight(plan: &MigrationPlan) {
     }
 }
 
-fn print_custom_commands(plan: &MigrationPlan) -> usize {
+fn print_custom_commands(plan: &MigrationPlan, unattended: bool) -> usize {
     let commands: Vec<_> = plan
         .steps
         .iter()
@@ -1019,8 +1088,8 @@ fn print_custom_commands(plan: &MigrationPlan) -> usize {
             _ => None,
         })
         .collect();
-    if commands.is_empty() {
-        return 0;
+    if commands.is_empty() || unattended {
+        return commands.len();
     }
     println!(
         "\n{}",

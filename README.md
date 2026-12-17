@@ -57,7 +57,7 @@ irm https://raw.githubusercontent.com/paipaiio/move/main/install.ps1 | iex
 <details>
 <summary>指定版本或目录、手动下载、从源码安装</summary>
 
-在运行脚本前设置环境变量。`MOVE_INSTALL_DIR` 指定安装目录，`MOVE_VERSION=v0.1.5` 指定版本，`MOVE_YES=1` 跳过安装确认。
+在运行脚本前设置环境变量。`MOVE_INSTALL_DIR` 指定安装目录，`MOVE_VERSION=v0.1.6` 指定版本，`MOVE_YES=1` 跳过安装确认。
 
 也可以从 [GitHub Releases](https://github.com/paipaiio/move/releases/latest) 下载与你的系统和处理器匹配的压缩包，核对校验值后解压到新目录。Windows 手动解压时，请把 `move.exe` 所在目录加入 `PATH`，或使用可执行文件的完整路径。
 
@@ -119,6 +119,32 @@ move restore move-manifest.toml
 ```
 
 某个包安装失败时，Move 会继续处理其余项目。解决问题后运行 `move restore move-manifest.toml --resume`，跳过上次成功且安装命令未变的项目。
+
+相邻的 Homebrew 工具或桌面应用会分组并行下载，每组最多 8 项。安装和进度保存仍逐项进行。实际提速取决于网速和本机缓存。
+
+### 睡前开始，第二天补装
+
+核对清单后，运行下面的命令，按提示确认一次。请保持电脑唤醒并联网。自动运行时可以再加 `-y` 跳过开始确认。
+
+```sh
+move restore move-manifest.toml --unattended
+```
+
+无人值守时，Move 会禁止 Homebrew 请求管理员授权，调用 `sudo` 时也不会等待输入密码。需要授权的项目和自定义命令会留待补装，其他安装继续。结果里会把它们和下载失败的项目分开列出。Move 不保存密码，第三方安装程序仍可能自行弹窗。
+
+**补装需要授权的软件时**，先核对报告。如果有自定义命令，请先用 `move review move-manifest.toml` 取消勾选，再运行下面的命令，按提示授权。
+
+```sh
+move restore move-manifest.toml --resume
+```
+
+**恢复自定义命令时**，单独勾选一条并核对内容。如果命令需要从标准输入读入配置，请先确认备份完整，再重新提供备份。把下面的 `backup.conf` 换成实际的备份文件。
+
+```sh
+move restore move-manifest.toml --resume -y < backup.conf
+```
+
+普通续传会继续跳过无人值守时留待处理的自定义命令。无需输入的命令请单独恢复，不加 `--resume`，并用 `--state` 指定另一个进度文件，保留之前的进度。
 
 ### 在换机前预览其他系统
 
@@ -260,7 +286,7 @@ move scan --tui --workspace ~/Projects -o projects.toml
 | `move review [PATH]` | 打开已有清单，调整选择和包名映射 |
 | `move plan [PATH] [--target-os OS] [--linux-distro DISTRO] [--modern]` | 预览目标系统的依赖、安装步骤和待处理项目 |
 | `move resolve [PATH] [--target-os OS]` | 逐个处理缺失的映射，目标为本机系统时可搜索候选包 |
-| `move restore [PATH] [-y] [-v] [--dry-run] [--resume] [--modern] [--state FILE] [--no-skip-installed]` | 在本机恢复。`-v` 显示详细输出，`-y` 跳过确认，`--no-skip-installed` 关闭已安装检查 |
+| `move restore [PATH] [-y] [-v] [--dry-run] [--resume] [--unattended] [--modern] [--state FILE] [--no-skip-installed]` | 在本机恢复。`--unattended` 将需授权的安装和自定义命令留待补装，`-v` 显示详情，`-y` 跳过确认，`--no-skip-installed` 关闭已安装检查 |
 | `move map <PKG> [--set provider:package]` | 查询包名或写入个人映射。用 `move map fd` 试查首页的例子 |
 | `move update [--check] [--version TAG] [-y]` | 检查更新或安装指定版本，替换前校验下载文件 |
 
@@ -285,7 +311,7 @@ CMD 内置了 `move`，PowerShell 也可能将它设为 `Move-Item` 的别名。
 <details>
 <summary>恢复中断或安装失败怎么办？</summary>
 
-Move 默认跳过检测到的已安装软件，也会在创建 Conda 环境前再次检查同名环境。正式恢复结束时，如果仍有安装失败、缺少工具或待手动映射的项目，程序会返回非零退出码。已安装和不兼容的跳过项不计为失败。
+Move 默认跳过检测到的已安装软件，也会在创建 Conda 环境前再次检查同名环境。正式恢复结束时，如果仍有安装失败、留待补装、缺少工具或待手动映射的项目，程序会返回非零退出码。已安装和不兼容的跳过项不计为失败。
 
 默认进度文件是 `~/.move/state.json`。解决问题后运行 `move restore move-manifest.toml --resume`。请沿用原来的清单路径和 `--state`、`--modern` 等选项。安装命令或指定版本发生变化时，相关步骤可能重新执行。
 
@@ -329,6 +355,7 @@ cargo = "ripgrep"
 
 ## 路线图
 
+- [v0.1.6](https://github.com/paipaiio/move/releases/tag/v0.1.6) 支持并行下载 Homebrew 软件包，支持用 `--unattended` 在无人值守时恢复环境。
 - [v0.1.5](https://github.com/paipaiio/move/releases/tag/v0.1.5) 支持 Ubuntu 22.04 直接安装，修复了管道传入的配置被确认提示读走、从其他目录扫描时漏掉 Cargo 工具的问题。
 - [v0.1.4](https://github.com/paipaiio/move/releases/tag/v0.1.4) 改进了断点续传、安装结果统计、Conda 环境选择和 Ubuntu 依赖安装。
 - [早期版本](https://github.com/paipaiio/move/releases) 提供跨系统预览、交互式筛选、依赖分析、命令确认和自更新。

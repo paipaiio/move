@@ -19,27 +19,117 @@ pub fn run_capture(program: &str, args: &[&str]) -> Result<CmdResult> {
 }
 
 fn capture(cmd: &mut Command) -> Result<CmdResult> {
-    let output = cmd.output()?;
-    Ok(CmdResult {
+    Ok(captured(cmd.output()?))
+}
+
+fn captured(output: std::process::Output) -> CmdResult {
+    CmdResult {
         success: output.status.success(),
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-    })
+    }
 }
 
 /// Runs a structured program + args directly (bypassing shell/PowerShell parsing pitfalls like `@`).
 /// When `verbose` is true, streams stdout/stderr directly to the terminal in real time.
 pub fn run_structured(program: &str, args: &[String], verbose: bool) -> Result<CmdResult> {
+    run_install_command(program, args, verbose, false)
+}
+
+/// Unattended installs keep diagnostics in memory even in verbose mode.
+pub fn run_install_command(
+    program: &str,
+    args: &[String],
+    verbose: bool,
+    unattended: bool,
+) -> Result<CmdResult> {
     let (exe, args) = resolve_program_for_os(program, args);
     let mut cmd = Command::new(exe);
-    cmd.args(args).stdin(Stdio::inherit());
-    if verbose {
+    if unattended {
+        disable_prompts(&mut cmd);
+    } else {
+        cmd.stdin(Stdio::inherit());
+    }
+    cmd.args(args);
+    #[cfg(unix)]
+    if unattended {
+        return capture_unattended(&mut cmd).with_context(|| format!("无法启动 {program}"));
+    }
+    if verbose && !unattended {
         run_status(&mut cmd)
     } else {
         capture(&mut cmd)
     }
     .with_context(|| format!("无法启动 {program}"))
+}
+
+fn disable_prompts(cmd: &mut Command) {
+    cmd.stdin(Stdio::null())
+        .env("HOMEBREW_NO_SUDO", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("GCM_INTERACTIVE", "never")
+        .env_remove("SSH_ASKPASS")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("PIP_NO_INPUT", "1");
+
+    #[cfg(unix)]
+    {
+        if std::path::Path::new(cmd.get_program()).ends_with("sudo") {
+            cmd.arg("-n");
+        }
+        // Unsetting SUDO_ASKPASS would allow the helper configured in sudo.conf.
+        cmd.env("SUDO_ASKPASS", "/usr/bin/false");
+    }
+}
+
+// Only one installer runs at a time. Keep its own process group separate
+// from Move's terminal so even a direct read from /dev/tty cannot block.
+#[cfg(unix)]
+static INSTALL_GROUP: std::sync::Mutex<Option<libc::pid_t>> = std::sync::Mutex::new(None);
+
+/// Called once by the CLI for a real unattended restore.
+#[cfg(unix)]
+pub fn forward_install_interrupts() -> Result<()> {
+    use signal_hook::{
+        consts::{SIGHUP, SIGINT, SIGTERM},
+        iterator::Signals,
+    };
+    let mut signals = Signals::new([SIGINT, SIGHUP, SIGTERM])?;
+    std::thread::spawn(move || {
+        if let Some(sig) = signals.forever().next() {
+            let active = INSTALL_GROUP.lock().unwrap();
+            if let Some(group) = *active {
+                // SAFETY: setsid created this group for the current installer only.
+                unsafe { libc::killpg(group, sig) };
+            }
+            signal_hook::low_level::exit(128 + sig);
+        }
+    });
+    Ok(())
+}
+
+#[cfg(unix)]
+fn capture_unattended(cmd: &mut Command) -> Result<CmdResult> {
+    use std::os::unix::process::CommandExt;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // SAFETY: setsid is async-signal-safe, with no locks or allocation after fork.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut group = INSTALL_GROUP.lock().unwrap();
+    let child = cmd.spawn()?;
+    *group = Some(child.id() as libc::pid_t);
+    drop(group);
+    let result = child.wait_with_output();
+    *INSTALL_GROUP.lock().unwrap() = None;
+    Ok(captured(result?))
 }
 
 /// Custom commands and private Conda channels can contain credentials.
@@ -172,6 +262,56 @@ fn persisted_path_entries() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unattended_overrides_password_prompts_on_the_child() {
+        let mut cmd = Command::new("brew");
+        disable_prompts(&mut cmd);
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for (name, value) in [
+            ("HOMEBREW_NO_SUDO", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_ASKPASS", ""),
+            ("SSH_ASKPASS_REQUIRE", "never"),
+            ("PIP_NO_INPUT", "1"),
+        ] {
+            assert_eq!(env[std::ffi::OsStr::new(name)], Some(value.as_ref()));
+        }
+        assert!(cmd.get_args().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unattended_sudo_is_noninteractive_even_with_an_absolute_path() {
+        for program in ["sudo", "/usr/bin/sudo"] {
+            let mut cmd = Command::new(program);
+            disable_prompts(&mut cmd);
+            cmd.arg("example");
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-n", "example"]);
+            assert!(cmd
+                .get_envs()
+                .any(|(k, v)| k == "SUDO_ASKPASS" && v == Some("/usr/bin/false".as_ref())));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unattended_has_no_terminal_and_captures_errors_even_when_verbose() {
+        let args = [
+            "-c",
+            r#"if [ -t 0 ] || ( : </dev/tty ) 2>/dev/null; then exit 9; fi
+               printf 'private output'
+               printf 'a password is required' >&2
+               exit 7"#,
+        ]
+        .map(String::from);
+        for verbose in [false, true] {
+            let result = run_install_command("sh", &args, verbose, true).unwrap();
+            assert_eq!(result.code, Some(7));
+            assert_eq!(result.stdout, "private output");
+            assert_eq!(result.stderr, "a password is required");
+        }
+    }
 
     #[test]
     fn merge_path_appends_only_new_dirs() {

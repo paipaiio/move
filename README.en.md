@@ -55,7 +55,7 @@ Both installers show the plan, ask for confirmation, and check the download agai
 <details>
 <summary>Choose a version or location, download an archive, or build from source</summary>
 
-Set environment variables before running the installer. Use `MOVE_INSTALL_DIR` for a custom directory, `MOVE_VERSION=v0.1.5` for a specific release, or `MOVE_YES=1` to skip confirmation.
+Set environment variables before running the installer. Use `MOVE_INSTALL_DIR` for a custom directory, `MOVE_VERSION=v0.1.6` for a specific release, or `MOVE_YES=1` to skip confirmation.
 
 You can also download an archive from [GitHub Releases](https://github.com/paipaiio/move/releases/latest). Choose the build for your system and processor, verify the checksum, and extract the archive into a new directory. On Windows, add the folder containing `move.exe` to `PATH` or use the full path to the executable.
 
@@ -119,6 +119,32 @@ move restore move-manifest.toml
 ```
 
 If a package fails to install, Move continues with the other items. Fix the issue and run `move restore move-manifest.toml --resume` to skip successful steps whose install commands are unchanged.
+
+Move asks Homebrew to download up to eight adjacent formulae or apps at once. Homebrew installs each item separately. Move saves progress after each install, even if other downloads failed. The speedup depends on your connection and what is already cached.
+
+### Leave a restore running overnight
+
+Review the manifest, run the command below and confirm once. Keep your computer awake and online. For automation, add `-y` to skip Move’s initial confirmation.
+
+```sh
+move restore move-manifest.toml --unattended
+```
+
+Move disables Homebrew administrator requests and runs `sudo` without waiting for a password. It lists items that need approval and custom commands separately from download failures. Move does not store passwords. Third-party installers can still open their own dialogs.
+
+**To approve installations**, review the report and deselect any custom commands with `move review move-manifest.toml`. Resume without `--unattended` so you can approve the remaining items.
+
+```sh
+move restore move-manifest.toml --resume
+```
+
+**To run a deferred custom command**, select just that command and check what it does. If it reads configuration from standard input, verify your backup first and supply it again. Replace `backup.conf` with your actual backup.
+
+```sh
+move restore move-manifest.toml --resume -y < backup.conf
+```
+
+A plain resume leaves deferred custom commands untouched. For a command that needs no input, restore it separately without `--resume`. Use a separate `--state` file to keep your earlier progress.
 
 ### Preview another operating system
 
@@ -260,7 +286,7 @@ The default manifest is `~/.move/move-manifest.toml`. A fresh scan overwrites it
 | `move review [PATH]` | Edit selections and package mappings in an existing manifest |
 | `move plan [PATH] [--target-os OS] [--linux-distro DISTRO] [--modern]` | Preview prerequisites, install commands, and unresolved items for a target system |
 | `move resolve [PATH] [--target-os OS]` | Resolve missing mappings one at a time. Search local candidates when targeting the current OS |
-| `move restore [PATH] [-y] [-v] [--dry-run] [--resume] [--modern] [--state FILE] [--no-skip-installed]` | Restore locally. Use `-v` for detailed output, `-y` to skip confirmation, or `--no-skip-installed` to disable the installed package check |
+| `move restore [PATH] [-y] [-v] [--dry-run] [--resume] [--unattended] [--modern] [--state FILE] [--no-skip-installed]` | Restore locally. Use `--unattended` to defer password prompts and custom commands, `-v` for details, `-y` to skip confirmation, or `--no-skip-installed` to disable the installed package check |
 | `move map <PKG> [--set provider:package]` | Look up or save a personal mapping. Try `move map fd` for the opening example |
 | `move update [--check] [--version TAG] [-y]` | Check for updates or install a release. Move verifies the download before replacement |
 
@@ -285,7 +311,7 @@ Command Prompt has a built-in `move` command. PowerShell may also use `move` as 
 <details>
 <summary>What if a restore stops or a package fails to install?</summary>
 
-By default, Move skips tools that are already installed. Before creating a Conda environment, it checks again for an existing environment with the same name. A restore exits with a nonzero status if any installations failed, prerequisites were missing, or mappings remain unresolved. Skipping installed or incompatible items does not count as a failure.
+By default, Move skips tools that are already installed. Before creating a Conda environment, it checks again for an existing environment with the same name. A restore exits with a nonzero status if any installations failed, items were deferred, prerequisites were missing, or mappings remain unresolved. Skipping installed or incompatible items does not count as a failure.
 
 Move saves progress in `~/.move/state.json` by default. After fixing the issue, run `move restore move-manifest.toml --resume`. Keep the same manifest path and options such as `--state` and `--modern`. Changing a command or requested version can cause Move to run the step again.
 
@@ -329,6 +355,7 @@ Run `cargo test --workspace` from the repository root before opening a pull requ
 
 ## Roadmap
 
+- [v0.1.6](https://github.com/paipaiio/move/releases/tag/v0.1.6) downloads Homebrew packages in parallel and adds `--unattended` for overnight runs.
 - [v0.1.5](https://github.com/paipaiio/move/releases/tag/v0.1.5) supports direct installation on Ubuntu 22.04. It fixes a confirmation prompt that consumed piped configuration data and a Cargo scan that missed tools when run from a different directory.
 - [v0.1.4](https://github.com/paipaiio/move/releases/tag/v0.1.4) improved resume behavior, install summaries, Conda environment selection, and prerequisite installation on Ubuntu.
 - [Earlier releases](https://github.com/paipaiio/move/releases) introduced cross-platform previews, interactive selection, dependency analysis, confirmation prompts, and self-updates.

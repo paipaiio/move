@@ -580,3 +580,252 @@ fn installed_custom_mapping_respects_the_same_skip_option_as_other_packages() {
         assert_eq!(fixture.0.join("calls").exists(), force, "{out:?}");
     }
 }
+
+#[cfg(unix)]
+impl Fixture {
+    // Explicit target overrides let the same fake brew exercise macOS and Linux.
+    fn brew(&self, items: &[(&str, &str)], args: &[&str]) -> (bool, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.0.join("brew");
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+    "install --cask interrupt")
+        trap 'echo stopped > stopped; exit 130' INT
+        kill -INT "$PPID"
+        /bin/sleep 1
+        echo continued > stopped ;;
+    "install jq")
+        [ -e unlinked ] && exit 0
+        echo conflict > unlinked
+        echo 'The link step did not complete successfully' >&2
+        exit 1 ;;
+    *broken*) [ -f fixed ] || { echo 'Download failed' >&2; exit 1; } ;;
+    "install --cask tex")
+        if [ "$HOMEBREW_NO_SUDO" = 1 ]; then
+            echo 'requires sudo, but sudo is unavailable or HOMEBREW_NO_SUDO is set.' >&2
+            exit 1
+        fi ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut manifest = String::from("schema_version='1.0'\ngenerated_at='2026-12-14T00:00:00Z'\n[source]\nos='macos'\narch='aarch64'\n");
+        for &(provider, name) in items {
+            let os = std::env::consts::OS;
+            manifest.push_str(&format!(
+                "\n[[items]]\nname='{name}'\nprovider='{provider}'\ncategory='system-package'\n[items.target_overrides.{os}]\nprovider='{provider}'\npackage='{name}'\n"
+            ));
+        }
+        fs::write(self.0.join("test.toml"), manifest).unwrap();
+        let out = self
+            .command()
+            .env("PATH", &self.0)
+            .env_remove("HOMEBREW_NO_SUDO")
+            .args([
+                "restore",
+                "test.toml",
+                "--state",
+                "state.json",
+                "--no-skip-installed",
+                "-y",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn brew_groups_only_downloads_and_defers_passwords() {
+    let f = Fixture::new("brew-unattended");
+    let items = [
+        ("brew", "one"),
+        ("brew", "two@2"),
+        ("brew-cask", "tex"),
+        ("brew-cask", "viewer"),
+    ];
+    let calls = f.0.join("calls");
+    let (ok, log) = f.brew(&items, &["--unattended", "--dry-run"]);
+    assert!(
+        ok && log.contains("计划安装: 4") && !calls.exists(),
+        "{log}"
+    );
+    let (ok, log) = f.brew(&items, &["--unattended", "-v"]);
+    assert!(
+        !ok && log.contains("成功安装: 3")
+            && log.contains("安装失败: 0")
+            && log.contains("需要管理员授权")
+            && log.contains("--resume"),
+        "{log}"
+    );
+    let first = "fetch --formula one two@2\ninstall one\ninstall two@2\nfetch --cask tex viewer\ninstall --cask tex\ninstall --cask viewer\n";
+    assert_eq!(fs::read_to_string(&calls).unwrap(), first);
+    let (ok, log) = f.brew(&items, &["--resume"]);
+    assert!(ok && log.contains("断点续传跳过: 3"), "{log}");
+    assert_eq!(
+        fs::read_to_string(calls).unwrap(),
+        format!("{first}install --cask tex\n")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn broken_formula_does_not_block_its_neighbours_or_hide_download_errors() {
+    let f = Fixture::new("brew-failure");
+    let items = [("brew", "aaa"), ("brew", "broken"), ("brew", "zzz")];
+    let (ok, log) = f.brew(&items, &["--unattended"]);
+    assert!(
+        !ok && log.contains("成功安装: 2")
+            && log.contains("安装失败: 1")
+            && log.contains("Download failed"),
+        "{log}"
+    );
+    assert!(!log.contains("需要管理员授权"), "{log}");
+    let calls = f.0.join("calls");
+    let first = fs::read_to_string(&calls).unwrap();
+    assert_eq!(
+        first,
+        "fetch --formula aaa broken zzz\ninstall aaa\ninstall broken\ninstall zzz\n"
+    );
+    fs::write(f.0.join("fixed"), "").unwrap();
+    let (ok, log) = f.brew(&items, &["--resume"]);
+    assert!(ok && log.contains("断点续传跳过: 2"), "{log}");
+    assert_eq!(
+        fs::read_to_string(calls).unwrap(),
+        format!("{first}install broken\n")
+    );
+}
+
+#[test]
+fn unattended_defers_custom_commands_without_consuming_or_replacing_configuration() {
+    let f = Fixture::new("unattended-custom");
+    let output = f.0.join("config");
+    fs::write(&output, "original").unwrap();
+    let command = ["echo private-command > config"];
+    let (out, log) = f.run(&command, &["--unattended", "-v"]);
+    assert!(
+        !out.status.success() && log.contains("--resume") && !log.contains("private-command"),
+        "{log}"
+    );
+    assert_eq!(fs::read_to_string(&output).unwrap(), "original");
+    let (out, log) = f.run(&command, &["--resume"]);
+    assert!(!out.status.success() && log.contains("未执行"), "{log}");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "original");
+    let (out, log) = f.run(&command, &[]);
+    assert!(out.status.success(), "{log}");
+    assert_ne!(fs::read(output).unwrap(), b"original");
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupt_reaches_the_unattended_installer_and_prevents_blind_resume() {
+    let f = Fixture::new("unattended-interrupt");
+    let items = [("brew-cask", "interrupt")];
+    let (ok, log) = f.brew(&items, &["--unattended"]);
+    assert!(!ok, "{log}");
+    let marker = f.0.join("stopped");
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(fs::read_to_string(marker).unwrap().trim(), "stopped");
+    let (ok, log) = f.brew(&items, &["--resume"]);
+    assert!(!ok && log.contains("上次执行"), "{log}");
+    assert_eq!(
+        fs::read_to_string(f.0.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn brew_installs_requested_dependencies_separately_and_never_retries_a_link_failure() {
+    let f = Fixture::new("brew-link");
+    let items = [("brew", "git"), ("brew", "jq"), ("brew", "pcre2")];
+    let (ok, log) = f.brew(&items, &[]);
+    assert!(
+        !ok && log.contains("安装失败: 1") && log.contains("link step"),
+        "{log}"
+    );
+    assert_eq!(
+        fs::read_to_string(f.0.join("calls")).unwrap(),
+        "fetch --formula git jq pcre2\ninstall git\ninstall jq\ninstall pcre2\n"
+    );
+    let state = move_core::executor::RestoreState::load(&f.0.join("state.json")).unwrap();
+    assert_eq!(
+        state.records["brew:jq"].status,
+        move_core::executor::StepStatus::Failed
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn deferred_command_report_requires_explicit_backup_and_a_separate_restore() {
+    let f = Fixture::new("deferred-backup");
+    let config = f.0.join("app.conf");
+    fs::write(&config, "original").unwrap();
+    let (out, log) = f.run(&["cat > app.conf"], &["--unattended"]);
+    assert!(
+        !out.status.success()
+            && log.contains("取消勾选自定义命令")
+            && log.contains("单独勾选")
+            && log.contains("重新提供备份")
+            && log.contains("-y < backup.conf"),
+        "{log}"
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), "original");
+    let mut cmd = f.command();
+    cmd.args([
+        "restore",
+        "test.toml",
+        "--resume",
+        "--no-skip-installed",
+        "--state",
+        "state.json",
+    ]);
+    assert!(!cmd.output().unwrap().status.success());
+    assert_eq!(fs::read_to_string(&config).unwrap(), "original");
+    let backup = f.0.join("backup.conf");
+    fs::write(&backup, "restored").unwrap();
+    let done = cmd
+        .arg("-y")
+        .stdin(fs::File::open(backup).unwrap())
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(fs::read_to_string(config).unwrap(), "restored");
+}
+
+#[test]
+fn deferring_a_changed_command_preserves_the_previous_success() {
+    let f = Fixture::new("preserve-success");
+    let original = ["echo done >> calls"];
+    assert!(f.run(&original, &[]).0.status.success());
+    let first = fs::read(f.0.join("calls")).unwrap();
+    let (out, _) = f.run(&["exit 9"], &["--resume", "--unattended"]);
+    assert!(!out.status.success());
+    let (out, log) = f.run(&original, &["--resume"]);
+    assert!(
+        out.status.success() && log.contains("断点续传跳过: 1"),
+        "{log}"
+    );
+    assert_eq!(fs::read(f.0.join("calls")).unwrap(), first);
+}

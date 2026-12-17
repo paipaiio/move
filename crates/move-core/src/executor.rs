@@ -1,10 +1,10 @@
-use crate::planner::{ExecSpec, MigrationPlan, StepAction};
-use crate::runner::{interactive_output, refresh_path, run_shell_command, run_structured};
+use crate::planner::{ExecSpec, MigrationPlan, PlanStep, StepAction};
+use crate::runner::{interactive_output, refresh_path, run_install_command, run_shell_command};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +41,9 @@ pub struct RestoreState {
     pub manifest_path: String,
     pub updated_at: DateTime<Utc>,
     pub records: BTreeMap<String, StepRecord>,
+    // Deferring a changed script must not erase the last command that actually ran.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    deferred_commands: BTreeSet<String>,
 }
 
 impl RestoreState {
@@ -49,6 +52,7 @@ impl RestoreState {
             manifest_path: manifest_path.to_string(),
             updated_at: Utc::now(),
             records: BTreeMap::new(),
+            deferred_commands: BTreeSet::new(),
         }
     }
 
@@ -186,12 +190,56 @@ pub struct ExecutionSummary {
     pub already_installed: usize,
     pub resumed_skipped: usize,
     pub failures: Vec<(String, String)>,
+    pub deferred: Vec<(String, &'static str)>,
 }
 
 pub struct ExecuteOptions {
     pub dry_run: bool,
     pub resume: bool,
+    pub unattended: bool,
+    pub has_backup_input: bool,
     pub verbose: bool,
+}
+
+// Ask Homebrew to download adjacent packages in parallel. Always install them
+// one by one so a link error and an explicitly requested dependency keep their
+// original meaning. A failed fetch is only a cache miss, never an install result.
+fn brew_downloads(steps: &[PlanStep], previous: &BTreeMap<String, StepRecord>) -> Vec<String> {
+    let kind = match steps[0].target_provider.as_deref() {
+        Some("brew") => "--formula",
+        Some("brew-cask") => "--cask",
+        _ => return Vec::new(),
+    };
+    let mut names = Vec::new();
+    for step in steps.iter().take(8) {
+        if step.stage != 1 || step.action != StepAction::Install || previous.contains_key(&step.id)
+        {
+            break;
+        }
+        let Some(ExecSpec::Structured { program, args }) = &step.exec else {
+            break;
+        };
+        let name = match args.as_slice() {
+            [verb, pkg] if kind == "--formula" && verb == "install" => pkg,
+            [verb, flag, pkg] if kind == "--cask" && verb == "install" && flag == "--cask" => pkg,
+            _ => break,
+        };
+        if program != "brew"
+            || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"@+._-".contains(&c))
+        {
+            break;
+        }
+        names.push(name.clone());
+    }
+    if names.len() < 2 {
+        return Vec::new();
+    }
+    let mut args = vec!["fetch".into(), kind.into()];
+    args.extend(names);
+    args
 }
 
 pub fn execute_plan<F>(
@@ -211,6 +259,7 @@ where
     if !opts.dry_run {
         refresh_path();
     }
+    let mut fetched_until = 0;
     for (i, step) in plan.steps.iter().enumerate() {
         let mut report = |status, detail: &str| {
             on_progress(
@@ -247,28 +296,62 @@ where
             report(StepStatus::Skipped, "已完成（断点续传跳过）");
             continue;
         }
-        let display = exec.preview();
-        if opts.dry_run {
-            summary.planned += 1;
-            report(StepStatus::Planned, &format!("[DRY-RUN] {display}"));
+        // A generic resume for administrator approval must not also run a
+        // deferred script with a missing backup on stdin.
+        if matches!(exec, ExecSpec::Shell { .. })
+            && (opts.unattended
+                || (state.deferred_commands.contains(&step.id) && !opts.has_backup_input))
+        {
+            let reason = "自定义命令，本次未执行";
+            if !opts.dry_run && state.deferred_commands.insert(step.id.clone()) {
+                state.save(state_path)?;
+            }
+            summary.deferred.push((step.source_name.clone(), reason));
+            report(StepStatus::Skipped, reason);
             continue;
         }
-        let check = conda_already_exists(exec);
+        if opts.dry_run {
+            summary.planned += 1;
+            report(
+                StepStatus::Planned,
+                &format!("[DRY-RUN] {}", exec.preview()),
+            );
+            continue;
+        }
+        let check = conda_already_exists(exec, opts.unattended);
         if matches!(check, Ok(true)) {
             summary.already_installed += 1;
             report(StepStatus::Skipped, "Conda 环境已存在，未改动");
             continue;
         }
 
+        if i >= fetched_until {
+            let args = brew_downloads(&plan.steps[i..], &previous);
+            if !args.is_empty() {
+                let count = args.len() - 2;
+                fetched_until = i + count;
+                report(
+                    StepStatus::Planned,
+                    &format!("正在用 Homebrew 并行下载 {count} 项"),
+                );
+                let _ = run_install_command("brew", &args, false, opts.unattended);
+            }
+        }
         // The durable running record must exist before a command can change anything.
         state.record(state_path, &step.id, StepStatus::Running, &digest)?;
-        report(StepStatus::Running, &display);
-        let result = check.and_then(|_| run_install(exec, opts.verbose));
+        report(StepStatus::Running, &exec.preview());
+        let result = check.and_then(|_| run_install(exec, &opts));
         let (status, detail) = match result {
-            Ok(()) => {
+            Ok(InstallOutcome::Installed) => {
+                state.deferred_commands.remove(&step.id);
                 refresh_path();
                 summary.succeeded += 1;
                 (StepStatus::Succeeded, String::new())
+            }
+            Ok(InstallOutcome::NeedsAuthorization) => {
+                let reason = "需要管理员授权";
+                summary.deferred.push((step.source_name.clone(), reason));
+                (StepStatus::Skipped, "需要管理员授权，已留待补装".to_owned())
             }
             Err(error) => {
                 let message = error.to_string();
@@ -286,35 +369,48 @@ where
 }
 
 // A conda create -y can overwrite an existing environment. Recheck just before execution.
-fn conda_already_exists(exec: &ExecSpec) -> Result<bool> {
+fn conda_already_exists(exec: &ExecSpec, unattended: bool) -> Result<bool> {
     let ExecSpec::Structured { program, args } = exec else {
         return Ok(false);
     };
     let Some(name) = conda_create_target(program, args) else {
         return Ok(false);
     };
-    conda_env_exists(program, &name)
+    conda_env_exists(program, &name, unattended)
         .with_context(|| format!("无法确认 conda 环境 {name} 是否已存在，为避免覆盖已跳过"))
 }
 
-fn run_install(exec: &ExecSpec, verbose: bool) -> Result<()> {
+enum InstallOutcome {
+    Installed,
+    NeedsAuthorization,
+}
+
+fn run_install(exec: &ExecSpec, opts: &ExecuteOptions) -> Result<InstallOutcome> {
     let private = exec.private_label();
     let result = match exec {
-        ExecSpec::Structured { program, args } => run_structured(
+        ExecSpec::Structured { program, args } => run_install_command(
             program,
             args,
-            verbose && (private.is_none() || interactive_output()),
+            opts.verbose && (private.is_none() || interactive_output()),
+            opts.unattended,
         )?,
-        ExecSpec::Shell { command } => run_shell_command(command, verbose)?,
+        ExecSpec::Shell { command } => run_shell_command(command, opts.verbose)?,
     };
     if result.success {
-        return Ok(());
+        return Ok(InstallOutcome::Installed);
     }
     if let Some(label) = private {
         match result.code {
             Some(code) => anyhow::bail!("{label}失败，退出码 {code}"),
             None => anyhow::bail!("{label}意外终止"),
         }
+    }
+    if opts.unattended
+        && (result.stderr.contains("HOMEBREW_NO_SUDO")
+            || result.stderr.contains("sudo: a password is required")
+            || result.stderr.contains("sudo: a terminal is required"))
+    {
+        return Ok(InstallOutcome::NeedsAuthorization);
     }
     let detail = result
         .stderr
@@ -368,9 +464,9 @@ pub fn conda_env_listed(info_json: &str, name: &str) -> Result<bool> {
             .any(|d| Path::new(d).join(name).exists()))
 }
 
-fn conda_env_exists(program: &str, name: &str) -> Result<bool> {
+fn conda_env_exists(program: &str, name: &str, unattended: bool) -> Result<bool> {
     let args = ["info", "--json"].map(String::from);
-    let res = run_structured(program, &args, false)?;
+    let res = run_install_command(program, &args, false, unattended)?;
     if !res.success {
         let last = res.stderr.lines().rev().find(|l| !l.trim().is_empty());
         anyhow::bail!("{}", last.unwrap_or("conda info 执行失败"));
@@ -457,6 +553,8 @@ mod tests {
             ExecuteOptions {
                 dry_run,
                 resume: true,
+                unattended: false,
+                has_backup_input: false,
                 verbose: false,
             },
             |_, _, _, status, _| events.push(status),
@@ -767,6 +865,8 @@ mod tests {
             ExecuteOptions {
                 dry_run: false,
                 resume: false,
+                unattended: false,
+                has_backup_input: false,
                 verbose: false,
             },
             |_, _, _, _, _| {},
