@@ -738,7 +738,8 @@ fn interrupt_reaches_the_unattended_installer_and_prevents_blind_resume() {
     assert!(!ok, "{log}");
     let marker = f.0.join("stopped");
     for _ in 0..100 {
-        if marker.exists() {
+        // The shell opens the file before echo writes the trap's result.
+        if fs::read_to_string(&marker).is_ok_and(|line| !line.trim().is_empty()) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
